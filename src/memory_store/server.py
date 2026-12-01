@@ -334,11 +334,9 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
             row["id"],
             {
                 **row,
-                # Preserve the established ranking contract: a semantic-only
-                # result starts with Qdrant's raw similarity and then receives
-                # its reciprocal-rank contribution. New relevance fields below
-                # make thresholding independent from this legacy score.
-                "score": 0 if rank_fusion else row.get("score", 0),
+                # Other scopes retain their legacy semantic-only base. Mail
+                # adds cosine once after merging, regardless of lexical overlap.
+                "score": 0 if rank_fusion or selected_store is mail_store else row.get("score", 0),
                 "lexical_score": 0,
                 "semantic_score": 0,
                 "lexical_evidence": 0,
@@ -351,6 +349,8 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
         item["semantic_score"] += score
         item["semantic_similarity"] = max(item["semantic_similarity"], row.get("score", 0))
     for item in merged.values():
+        if selected_store is mail_store and not rank_fusion:
+            item["score"] += item["semantic_similarity"]
         lexical_relevance = (
             max(0.0, item["lexical_evidence"]) / max_lexical_evidence
             if max_lexical_evidence
@@ -369,7 +369,8 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
                 + bonus
                 + (
                     item["semantic_similarity"]
-                    if not item["lexical_score"] and not item.get("fuzzy_match")
+                    if selected_store is mail_store
+                    or (not item["lexical_score"] and not item.get("fuzzy_match"))
                     else 0
                 )
             )

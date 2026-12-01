@@ -1,4 +1,4 @@
-"""Opt-in local-only DE/EN mail expansion and original-prefix-protected RRF.
+"""Opt-in local-only DE/EN mail expansion and unpinned RRF.
 
 No query, model output or message data is logged or cached. A bounded daemon
 worker keeps even a stalled HTTP peer outside the caller's translation budget.
@@ -150,7 +150,7 @@ def translate(query):
 
 
 def merge(original, translated):
-    """Dedupe by message path, pin original top two, then equal-weight RRF (k=60).
+    """Dedupe by message path, then equal-weight RRF (k=60) without a pinned prefix.
 
     Each message contributes at most once per list, independent of chunk count.
     Original row/provenance wins when a message occurs in both lists. Scores in
@@ -168,6 +168,4 @@ def merge(original, translated):
             rows.setdefault(key, row)
             scores[key] = scores.get(key, 0.0) + reciprocal_rank(len(seen))
     ranked_keys = sorted(rows, key=lambda key: -scores[key])
-    protected = list(dict.fromkeys(row["path"] for row in original))[:2]
-    ranked_keys = protected + [key for key in ranked_keys if key not in protected]
     return [rows[key] for key in ranked_keys]
