@@ -395,8 +395,8 @@ _WORD = re.compile(r"[^\W\d_]+")
 _CYRILLIC = re.compile(r"[Ѐ-ӿ]")
 
 
-def detect_language(text):
-    """Heuristic ``de``/``en``/``ru``/``other`` from script and function-word frequency."""
+def detect_language(text, *, min_stopword_hits=_MIN_STOPWORD_HITS):
+    """Heuristic language from script/function words; short queries may lower the hit threshold."""
     sample = text[:_LANGUAGE_SAMPLE_CHARS]
     letters = _WORD.findall(sample)
     if not letters:
@@ -410,7 +410,7 @@ def detect_language(text):
     en_hits = sum(1 for word in folded if word in _STOPWORDS_EN)
     de_hits += sum(sample.count(char) for char in "äöüßÄÖÜ") // 3
     best, hits = ("de", de_hits) if de_hits > en_hits else ("en", en_hits)
-    if hits < _MIN_STOPWORD_HITS or hits / len(folded) < _MIN_STOPWORD_SHARE or de_hits == en_hits:
+    if hits < min_stopword_hits or hits / len(folded) < _MIN_STOPWORD_SHARE or de_hits == en_hits:
         return "other"
     return best
 

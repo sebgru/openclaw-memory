@@ -17,6 +17,8 @@ from .embeddings import EmbeddingClient
 from .facts import FactError, FactStore, authorized, token_from_env
 from .fusion import RRF_K, _identities, fuse_scopes
 from .indexer import Indexer
+from .mail_dual import merge as merge_mail_queries
+from .mail_dual import translate as translate_mail_query
 from .maintenance import database_availability, verify_database
 from .nimble import rerank as nimble_rerank
 from .promotion import PromotionError, candidates, promote
@@ -552,6 +554,24 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
             _search_state.rank_fusion = mode == "rrf"
             try:
                 rows = hybrid_search(query, limit * 3, mail_store, mail_vector_store)
+                original_fallback = getattr(_search_state, "lexical_fallback", False)
+                try:
+                    translated_query = translate_mail_query(query)
+                except Exception:
+                    translated_query = None
+                if translated_query:
+                    try:
+                        _search_state.lexical_fallback = False
+                        translated_rows = hybrid_search(
+                            translated_query, limit * 3, mail_store, mail_vector_store
+                        )
+                        if not getattr(_search_state, "lexical_fallback", False):
+                            rows = merge_mail_queries(rows, translated_rows)
+                    except Exception:
+                        # Auxiliary search failures never invalidate original results.
+                        pass
+                    finally:
+                        _search_state.lexical_fallback = original_fallback
             finally:
                 _search_state.rank_fusion = previous_mode
         except Exception:
