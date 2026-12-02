@@ -1,4 +1,4 @@
-"""Invented fixtures only: local translation boundaries and protected mail fusion."""
+"""Invented fixtures only: local translation boundaries and unpinned mail fusion."""
 
 import io
 import json
@@ -195,12 +195,12 @@ def row(path, chunk=1):
     return {"path": path, "id": f"{path}-{chunk}", "text": "invented", "line": chunk}
 
 
-def test_rrf_pins_original_head_dedupes_and_keeps_original_row():
+def test_rrf_unpinned_dedupes_and_keeps_original_row():
     original = [row("a"), row("a", 2), row("b"), row("c")]
     translated = [row("c", 4), row("c", 5), row("d"), row("b", 2)]
     results = dual.merge(original, translated)
-    assert [r["path"] for r in results] == ["a", "b", "c", "d"]
-    assert results[2] is original[-1]
+    assert [r["path"] for r in results] == ["c", "b", "a", "d"]
+    assert results[0] is original[-1]
     assert dual.merge([], translated)[0] is translated[0]
     assert dual.merge(original, []) == [original[0], original[2], original[3]]
     assert dual.merge([], []) == []
@@ -248,7 +248,9 @@ def test_mail_integration_preserves_original_and_fallback(
             if translation
             else ["Invoice original unchanged"]
         )
-        assert results[0]["path"] == "original-1"
+        assert results[0]["path"] == (
+            "original-2" if translation and not fail_aux and not degraded_aux else "original-1"
+        )
         assert len({r["path"] for r in results}) == 3
         assert server._search_state.lexical_fallback is False
         assert coverage["mail"] == "searched"
@@ -307,3 +309,15 @@ def test_translation_wrapper_exception_preserves_original(tmp_path, monkeypatch)
         assert coverage["mail"] == "searched"
     finally:
         mail.close()
+
+
+def test_unpinned_fusion_recovers_cross_list_candidate_outside_original_top_two():
+    original = [row("original-1"), row("original-2"), row("original-3"), row("shared")]
+    translated = [row("translation-1"), row("translation-2"), row("shared", 2)]
+    results = dual.merge(original, translated)
+    assert results[0] is original[-1]
+    assert [r["path"] for r in results[:3]] == ["shared", "original-1", "translation-1"]
+    # Original #3 is eligible for fusion, but not guaranteed a protected slot.
+    assert {r["path"] for r in results} == {r["path"] for r in original + translated}
+    # No translation still preserves every original rank, including original #3.
+    assert dual.merge(original, []) == original

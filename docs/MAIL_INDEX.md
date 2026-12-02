@@ -111,19 +111,21 @@ Query text and model output are neither logged nor cached by this module.
 
 Each search retrieves the existing `3 * limit` chunk candidate budget. Each ranked
 list is deduplicated by message path before equal-weight reciprocal-rank fusion
-(`k=60`). The **first two distinct original messages are pinned in original order**;
-remaining slots use RRF. At limit 3, at least two original messages survive and one
-slot can introduce a translation-supported candidate. Limits 1 and 2 intentionally
-retain only the original prefix. Original metadata wins on duplicate messages.
-RRF scores are internal: returned score/provenance fields keep their backend meaning.
+(`k=60`), without pinning an original prefix. Cross-list support can displace
+original-only results, including the original top two. The original query remains
+a search leg, and its metadata wins on duplicate messages. RRF scores are internal:
+returned score/provenance fields keep their backend meaning. This fusion applies
+only when the existing `MAIL_DUAL_LANGUAGE` opt-in produces a usable translation.
 
-Why protect a prefix? An original-only #1 contributes `1/61 = 0.01639`, while a
-cross-language #9/#9 contributes `2/69 = 0.02899`: ordinary RRF can displace even the
-original winner with a weak cross-list overlap. Pinning prevents that; protecting
-#2 additionally avoids displacing a strong original answer merely to fill the three
-result slots. This is not a general guarantee of unchanged hit@3: an answer found
-only at original #3 may still be displaced. Translation quality and provisional
-mail labels require separate offline and eligible owner-chat acceptance checks.
+Mail legacy hybrid scoring gives every validated vector-backed candidate its raw
+cosine base exactly once, including lexical and fuzzy overlaps. Existing rank
+contributions, exact-match bonuses, candidate budgets and vector validation remain
+unchanged. Other scopes retain their existing scoring; rank-only mode remains
+rank-only (its legacy-score diagnostic reflects the mail correction).
+
+Unpinned fusion does not guarantee unchanged hit@3 for every original query.
+Translation quality and provisional mail labels require separate offline and
+eligible owner-chat acceptance checks.
 
 Translation timeout, worker saturation, invalid output, and auxiliary search errors
 return the original result list unchanged. A failure of the original backend still
