@@ -38,7 +38,8 @@ For a tiered memory layout, including a separate historical session archive and 
 | `ARCHIVE_ROOT` | unset | Enables the archive API; separate SQLite/Qdrant collections |
 | `ARCHIVE_SQLITE_PATH` | `archive.db` | SQLite database for the archive index |
 | `ARCHIVE_QDRANT_COLLECTION` | `memory-archive` | Qdrant collection for the archive index |
-| `UNIFIED_FUSION_MODE` | `legacy` | `rrf` enables rank-only within/across-scope fusion, tier prior, metadata adjustments and canonical dedup; see [Rank fusion](docs/RANK_FUSION.md). Legacy remains default pending owner-labelled evaluation and consumer audit; tier rank offsets are 0/1/2/4 |
+| `LEXICAL_BILINGUAL_EXPANSION` | unset | Set to `true` to append curated, exact-word German/English translations to broad FTS queries; exact, fuzzy and semantic searches retain the original query. This can change lexical ranking and recall. |
+| `UNIFIED_FUSION_MODE` | `legacy` | `rrf` enables rank-only within/across-scope fusion (including per-corpus search endpoints), tier prior, metadata adjustments and canonical dedup; see [Rank fusion](docs/RANK_FUSION.md). Legacy remains default pending owner-labelled evaluation and consumer audit; tier rank offsets are 0/1/2/4 |
 | `PROMPT_MIN_RELEVANCE` | `0.2` | Minimum normalized evidence score for `profile=prompt` |
 | `PROMPT_MEMORY_QUOTA` | `3` | Maximum memory results in the prompt profile |
 | `PROMPT_ARTIFACT_QUOTA` | `1` | Maximum artifact results in the prompt profile |

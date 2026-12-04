@@ -28,6 +28,33 @@ DOC_METADATA_COLUMNS = (
 )
 
 
+# Deliberately small, exact-word vocabulary: no stemming or recursive expansion.
+_BILINGUAL_PAIRS = (
+    ("rechnung", "invoice"),
+    ("quittung", "receipt"),
+    ("vertrag", "contract"),
+    ("bestellung", "order"),
+    ("erstattung", "refund"),
+    ("termin", "appointment"),
+    ("versicherung", "insurance"),
+    ("garantie", "warranty"),
+)
+_BILINGUAL_TERMS = {word: other for a, b in _BILINGUAL_PAIRS for word, other in ((a, b), (b, a))}
+
+
+def _lexical_terms(query, expand=False):
+    """Keep original FTS terms and append exact curated translations once."""
+    terms = [term.replace('"', "") for term in query.split() if term]
+    if expand:
+        seen = {term.casefold() for term in terms}
+        for term in tuple(terms):
+            translation = _BILINGUAL_TERMS.get(term.casefold())
+            if translation and translation not in seen:
+                terms.append(translation)
+                seen.add(translation)
+    return terms
+
+
 def _fold(text):
     """Casefold and strip diacritics (ß -> ss) for typo comparison."""
     import unicodedata
@@ -76,11 +103,18 @@ class SQLiteStore:
         read_timeout: float | None = None,
         enable_fuzzy: bool = True,
         doc_metadata: bool = False,
+        bilingual_expansion: bool | None = None,
     ):
         """``doc_metadata`` adds the ranking-metadata columns to ``chunks`` (documents DB only)."""
         self.path = str(path)
         self.enable_fuzzy = enable_fuzzy
         self.doc_metadata = doc_metadata
+        self.bilingual_expansion = (
+            os.getenv("LEXICAL_BILINGUAL_EXPANSION", "").strip().lower()
+            in {"1", "true", "yes", "on"}
+            if bilingual_expansion is None
+            else bilingual_expansion
+        )
         # Upper bound on how long a search waits for a file lock held by a
         # long-running writer before failing fast with ``OperationalError``.
         self.read_timeout = _default_read_timeout() if read_timeout is None else read_timeout
@@ -287,7 +321,7 @@ class SQLiteStore:
     def search(self, query, limit=10):
         if not query.strip():
             return []
-        safe = " OR ".join('"' + x.replace('"', "") + '"' for x in query.split() if x)
+        safe = " OR ".join('"' + x + '"' for x in _lexical_terms(query, self.bilingual_expansion))
         with self._read_connection() as db:
             rows = db.execute(
                 "SELECT c.*, bm25(chunks_fts) AS rank FROM chunks_fts f JOIN chunks c ON c.id=f.id WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?",
