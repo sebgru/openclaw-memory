@@ -1,4 +1,4 @@
-"""Optional, default-off Nimble reranking. Local Ollama; all-or-nothing."""
+"""Optional, default-off Nimble reranking. Local Ollama; all-or-nothing bar overflow demotion."""
 
 import concurrent.futures
 import ipaddress
@@ -9,6 +9,7 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
@@ -16,7 +17,10 @@ logger = logging.getLogger(__name__)
 
 LOCAL_HOSTS = {"localhost", "ollama-coder", "ollama-rerank"}
 MAX_RESPONSE_BYTES = 1_000_000
-MAX_TEXT_CHARS = 8_000
+DEFAULT_PASSAGE_CHARS, MIN_PASSAGE_CHARS, MAX_PASSAGE_CHARS = 4_000, 1_000, 8_000
+MAX_QUERY_CHARS = 1_000
+# Scores below any valid probability; demoted candidates keep their fused order.
+DEMOTED_SCORE = -1.0
 MODEL = "nimble:9b"
 # Must stay below the caller's request window so a cold reranker cannot break /unified/search.
 MAX_DEADLINE = 4.0
@@ -104,11 +108,30 @@ def _keep_alive():
     return value
 
 
+def max_passage_chars():
+    """Per-candidate character cap keeping query, passage and prompt inside Nimble's context."""
+    try:
+        value = int(os.getenv("NIMBLE_RERANK_MAX_PASSAGE_CHARS", str(DEFAULT_PASSAGE_CHARS)))
+    except ValueError:
+        return DEFAULT_PASSAGE_CHARS
+    return min(MAX_PASSAGE_CHARS, max(MIN_PASSAGE_CHARS, value))
+
+
+def _clip(text, limit):
+    """Cut to at most limit chars, at the last whitespace when it keeps at least half."""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    boundary = max(cut.rfind(" "), cut.rfind("\n"), cut.rfind("\t"))
+    return cut[:boundary].rstrip() if boundary >= limit // 2 else cut
+
+
 def _score(endpoint, timeout, query, text):
+    query, text = _clip(query, MAX_QUERY_CHARS), _clip(text, max_passage_chars())
     body = json.dumps(
         {
             "model": MODEL,
-            "state": f"Query:\n{query}\n\nCandidate:\n{text[:MAX_TEXT_CHARS]}",
+            "state": f"Query:\n{query}\n\nCandidate:\n{text}",
             "questions": {
                 "relevance": {
                     "type": "choice",
@@ -146,23 +169,45 @@ def concurrency():
     return min(MAX_CONCURRENCY, max(1, value))
 
 
+def _remaining(expires):
+    remaining = expires - time.monotonic()
+    if remaining <= 0:
+        raise RerankError("total scoring deadline exceeded")
+    return remaining
+
+
+def _is_overflow(exc):
+    return isinstance(exc, urllib.error.HTTPError) and exc.code == 400
+
+
+def _score_candidate(endpoint, expires, query, text):
+    """Score one candidate; a 400 (context overflow) retries once at half length, then demotes."""
+    try:
+        return _score(endpoint, _remaining(expires), query, text)
+    except urllib.error.HTTPError as exc:
+        if not _is_overflow(exc):
+            raise
+    shorter = _clip(text, min(len(text), max_passage_chars()) // 2)
+    try:
+        return _score(endpoint, _remaining(expires), query, shorter)
+    except urllib.error.HTTPError as exc:
+        if not _is_overflow(exc):
+            raise
+    logger.warning("Nimble rejected candidate after retry; demoting it")
+    return DEMOTED_SCORE
+
+
 def _score_all(endpoint, deadline, query, selected):
     """Score every selected candidate within one total deadline or raise."""
-    started = time.monotonic()
+    expires = time.monotonic() + deadline
     texts = [str(item.get("text", "")) for item in selected]
     workers = concurrency()
     if workers == 1:
-        scores = []
-        for text in texts:
-            remaining = deadline - (time.monotonic() - started)
-            if remaining <= 0:
-                raise RerankError("total scoring deadline exceeded")
-            scores.append(_score(endpoint, remaining, query, text))
-        return scores
+        return [_score_candidate(endpoint, expires, query, text) for text in texts]
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
     try:
-        # Each request gets the whole budget as socket timeout; the shared wait enforces the total.
-        futures = [pool.submit(_score, endpoint, deadline, query, text) for text in texts]
+        # Each request gets the remaining budget as socket timeout; the shared wait enforces the total.
+        futures = [pool.submit(_score_candidate, endpoint, expires, query, text) for text in texts]
         done, pending = concurrent.futures.wait(
             futures, timeout=deadline, return_when=concurrent.futures.FIRST_EXCEPTION
         )
