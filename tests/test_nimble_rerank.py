@@ -660,6 +660,20 @@ class NimbleUnitTests(unittest.TestCase):
         with mock.patch.object(nimble, "_score", side_effect=score):
             self.assertEqual(nimble.rerank("zeta", rows), before)
 
+    def test_overflow_then_retry_http_error_returns_baseline(self):
+        rows = [dict(ROWS[0], id=f"r{i}", text=f"t{i} " + "z " * 500) for i in range(2)]
+        before = copy.deepcopy(rows)
+        errors = iter([self._http_error(400), self._http_error(500)])
+
+        def score(endpoint, timeout, query, text):
+            if text.startswith("t0"):
+                raise next(errors)
+            return 0.5
+
+        with mock.patch.object(nimble, "_score", side_effect=score):
+            self.assertEqual(nimble.rerank("zeta", rows), before)
+        self.assertGreater(nimble._skip_until, time.monotonic())
+
 
 if __name__ == "__main__":
     unittest.main()
