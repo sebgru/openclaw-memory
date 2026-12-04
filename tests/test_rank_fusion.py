@@ -310,6 +310,38 @@ class RankFusionTests(unittest.TestCase):
             ["curated.md", "doc.md", "main-second.md", "doc-second.md"],
         )
 
+    def test_fused_stage_reranks_final_fused_order_once(self):
+        main, documents = object(), object()
+
+        def hybrid(query, limit, selected, vector):
+            if selected is main:
+                return [hit("curated"), hit("main-second")]
+            return [hit("doc", "document"), hit("doc-second", "document")]
+
+        def run(env):
+            with (
+                patch.dict(os.environ, {"UNIFIED_FUSION_MODE": "rrf", **env}),
+                patch.object(server, "store", main),
+                patch.object(server, "archive_store", None),
+                patch.object(server, "documents_store", documents),
+                patch.object(server, "hybrid_search", side_effect=hybrid),
+                patch.object(
+                    server, "nimble_rerank", side_effect=lambda q, rows: list(reversed(rows))
+                ) as nimble,
+            ):
+                results, _ = server.unified_search("topic", 10)
+            nimble.assert_called_once()
+            return [r["path"] for r in nimble.call_args.args[1]], [r["path"] for r in results]
+
+        with patch.object(server, "nimble_rerank", side_effect=lambda q, rows: rows):
+            fused = [r["path"] for r in server_search_rrf(server, main, documents, hybrid)]
+        sent, results = run({"NIMBLE_RERANK_STAGE": "fused"})
+        self.assertEqual(sent, fused)
+        self.assertEqual(results, list(reversed(fused)))
+        # Default stage keeps the scope-interleaved, lane-slot rerank.
+        sent, _ = run({})
+        self.assertEqual(sent, ["curated.md", "doc.md", "main-second.md", "doc-second.md"])
+
     def test_weak_no_match_remains_low_confidence_after_prior(self):
         selected = Mock(spec=["search"])
         selected.search.return_value = []
@@ -652,6 +684,17 @@ class RankFusionTests(unittest.TestCase):
         finally:
             http.shutdown()
             http.server_close()
+
+
+def server_search_rrf(server, main, documents, hybrid):
+    with (
+        patch.dict(os.environ, {"UNIFIED_FUSION_MODE": "rrf"}),
+        patch.object(server, "store", main),
+        patch.object(server, "archive_store", None),
+        patch.object(server, "documents_store", documents),
+        patch.object(server, "hybrid_search", side_effect=hybrid),
+    ):
+        return server.unified_search("topic", 10)[0]
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """Optional, default-off Nimble reranking. Local Ollama; all-or-nothing."""
 
+import concurrent.futures
 import ipaddress
 import json
 import logging
@@ -21,6 +22,8 @@ MODEL = "nimble:9b"
 MAX_DEADLINE = 4.0
 DEFAULT_DEADLINE = 3.0
 WARMUP_TIMEOUT = 60.0
+DEFAULT_CANDIDATES, MAX_CANDIDATES = 10, 50
+MAX_CONCURRENCY = 4
 DEFAULT_COOLDOWN, MIN_COOLDOWN, MAX_COOLDOWN = 30.0, 5.0, 300.0
 _state_lock = threading.Lock()
 _skip_until = 0.0
@@ -56,7 +59,10 @@ def settings():
             MAX_DEADLINE,
             max(0.05, float(os.getenv("NIMBLE_RERANK_TIMEOUT", str(DEFAULT_DEADLINE)))),
         )
-        cap = min(10, max(1, int(os.getenv("NIMBLE_RERANK_MAX_CANDIDATES", "10"))))
+        cap = min(
+            MAX_CANDIDATES,
+            max(1, int(os.getenv("NIMBLE_RERANK_MAX_CANDIDATES", str(DEFAULT_CANDIDATES)))),
+        )
     except ValueError:
         return None
     return endpoint.rstrip("/") + "/v1/systemone", deadline, cap
@@ -131,6 +137,42 @@ def _score(endpoint, timeout, query, text):
         raise RerankError("malformed systemone response") from exc
 
 
+def concurrency():
+    """Parallel scoring requests per query; 1 (default) keeps sequential scoring."""
+    try:
+        value = int(os.getenv("NIMBLE_RERANK_CONCURRENCY", "1"))
+    except ValueError:
+        return 1
+    return min(MAX_CONCURRENCY, max(1, value))
+
+
+def _score_all(endpoint, deadline, query, selected):
+    """Score every selected candidate within one total deadline or raise."""
+    started = time.monotonic()
+    texts = [str(item.get("text", "")) for item in selected]
+    workers = concurrency()
+    if workers == 1:
+        scores = []
+        for text in texts:
+            remaining = deadline - (time.monotonic() - started)
+            if remaining <= 0:
+                raise RerankError("total scoring deadline exceeded")
+            scores.append(_score(endpoint, remaining, query, text))
+        return scores
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    try:
+        # Each request gets the whole budget as socket timeout; the shared wait enforces the total.
+        futures = [pool.submit(_score, endpoint, deadline, query, text) for text in texts]
+        done, pending = concurrent.futures.wait(
+            futures, timeout=deadline, return_when=concurrent.futures.FIRST_EXCEPTION
+        )
+        if pending:
+            raise RerankError("total scoring deadline exceeded")
+        return [future.result() for future in futures]
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def _reset_state():
     global _skip_until, _warming
     with _state_lock:
@@ -196,19 +238,8 @@ def rerank(query, results):
         return exact + selected + remaining_non_exact
     if time.monotonic() < _skip_until:
         return baseline
-    started = time.monotonic()
-    scores = {}
     try:
-        for index, item in enumerate(selected):
-            remaining = deadline - (time.monotonic() - started)
-            if remaining <= 0:
-                raise RerankError("total scoring deadline exceeded")
-            scores[index] = _score(
-                endpoint,
-                remaining,
-                query,
-                str(item.get("text", "")),
-            )
+        scores = _score_all(endpoint, deadline, query, selected)
     except Exception:  # noqa: BLE001 - no partial ordering may escape
         _fail_fast(endpoint, query, selected)
         return baseline
