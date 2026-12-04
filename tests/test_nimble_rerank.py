@@ -296,6 +296,7 @@ class NimbleUnitTests(unittest.TestCase):
         "NIMBLE_RERANK_COOLDOWN",
         "NIMBLE_RERANK_KEEP_ALIVE",
         "NIMBLE_RERANK_CONCURRENCY",
+        "NIMBLE_RERANK_MAX_PASSAGE_CHARS",
     )
 
     def setUp(self):
@@ -533,6 +534,131 @@ class NimbleUnitTests(unittest.TestCase):
                     self.assertEqual(nimble.rerank("zeta", rows), before)
                 self.assertLess(time.monotonic() - started, 0.45)
                 self.assertGreater(nimble._skip_until, time.monotonic())
+
+    def test_passage_cap_default_and_bounds(self):
+        self.assertEqual(nimble.max_passage_chars(), 4_000)
+        for value, expected in (
+            ("2500", 2500),
+            ("10", nimble.MIN_PASSAGE_CHARS),
+            ("99999", nimble.MAX_PASSAGE_CHARS),
+            ("nope", nimble.DEFAULT_PASSAGE_CHARS),
+            ("", nimble.DEFAULT_PASSAGE_CHARS),
+        ):
+            with self.subTest(value=value):
+                os.environ["NIMBLE_RERANK_MAX_PASSAGE_CHARS"] = value
+                self.assertEqual(nimble.max_passage_chars(), expected)
+
+    def test_clip_prefers_whitespace_boundary(self):
+        self.assertEqual(nimble._clip("short text", 100), "short text")
+        self.assertEqual(nimble._clip("alpha bravo charlie", 13), "alpha bravo")
+        self.assertEqual(nimble._clip("alpha\nbravo charlie", 9), "alpha")
+        # No whitespace in the second half: hard cut at the limit.
+        self.assertEqual(nimble._clip("ab " + "x" * 20, 10), "ab " + "x" * 7)
+        self.assertEqual(nimble._clip("x" * 20, 10), "x" * 10)
+
+    def _sent_state(self, query, text):
+        ok = json.dumps(
+            {
+                "answers": {
+                    "relevance": {
+                        "type": "choice",
+                        "choice": "relevant",
+                        "probabilities": {"relevant": 0.9, "not_relevant": 0.1},
+                    }
+                }
+            }
+        ).encode()
+        with mock.patch.object(
+            nimble.urllib.request, "urlopen", return_value=FakeResponse(body=ok)
+        ) as urlopen:
+            nimble._score(self.ENDPOINT, 1.0, query, text)
+        return json.loads(urlopen.call_args.args[0].data)["state"]
+
+    def test_score_caps_query_and_passage(self):
+        os.environ["NIMBLE_RERANK_MAX_PASSAGE_CHARS"] = "1000"
+        state = self._sent_state("q" * 5000, "word " * 1000)
+        query, candidate = state.split("\n\nCandidate:\n")
+        self.assertEqual(len(query), len("Query:\n") + nimble.MAX_QUERY_CHARS)
+        self.assertLessEqual(len(candidate), 1000)
+        self.assertTrue(candidate.endswith("word"))
+
+    @staticmethod
+    def _http_error(code):
+        return nimble.urllib.error.HTTPError("http://x", code, "err", {}, None)
+
+    def test_single_overflow_retries_at_half_length(self):
+        rows = [dict(ROWS[0], id=f"r{i}", text=f"t{i} " + "y " * 3000) for i in range(3)]
+        sent = []
+
+        def score(endpoint, timeout, query, text):
+            sent.append((text[:2], len(text)))
+            if text.startswith("t1") and len(text) > 2000:
+                raise self._http_error(400)
+            return {"t0": 0.1, "t1": 0.9, "t2": 0.5}[text[:2]]
+
+        with mock.patch.object(nimble, "_score", side_effect=score):
+            reranked = nimble.rerank("zeta", rows)
+        self.assertEqual([r["id"] for r in reranked], ["r1", "r2", "r0"])
+        retried = [length for key, length in sent if key == "t1"]
+        self.assertEqual(len(retried), 2)
+        self.assertLessEqual(retried[1], nimble.DEFAULT_PASSAGE_CHARS // 2)
+        self.assertEqual(self.warm.call_count, 0)
+
+    def test_repeated_overflow_demotes_only_that_candidate(self):
+        for workers in ("1", "4"):
+            with self.subTest(concurrency=workers):
+                os.environ["NIMBLE_RERANK_CONCURRENCY"] = workers
+                rows = [dict(ROWS[0], id=f"r{i}", text=f"t{i} long text") for i in range(4)]
+                calls = []
+
+                def score(endpoint, timeout, query, text, calls=calls):
+                    calls.append(text[:2])
+                    if text[:2] in ("t0", "t2"):
+                        raise self._http_error(400)
+                    return {"t1": 0.2, "t3": 0.8}[text[:2]]
+
+                with mock.patch.object(nimble, "_score", side_effect=score):
+                    reranked = nimble.rerank("zeta", rows)
+                self.assertEqual([r["id"] for r in reranked], ["r3", "r1", "r0", "r2"])
+                self.assertEqual(calls.count("t0"), 2)
+                self.assertEqual(calls.count("t2"), 2)
+                self.assertEqual(nimble._skip_until, 0.0)
+
+    def test_non_overflow_errors_still_return_baseline(self):
+        for error in (
+            self._http_error(500),
+            self._http_error(404),
+            TimeoutError("slow"),
+            OSError("down"),
+            nimble.RerankError("malformed systemone response"),
+        ):
+            with self.subTest(error=repr(error)):
+                nimble._reset_state()
+                rows = [dict(ROWS[0], id=f"r{i}", text=f"t{i}") for i in range(3)]
+                before = copy.deepcopy(rows)
+
+                def score(endpoint, timeout, query, text, error=error):
+                    if text == "t1":
+                        raise error
+                    return 0.9 if text == "t2" else 0.1
+
+                with mock.patch.object(nimble, "_score", side_effect=score) as scored:
+                    self.assertEqual(nimble.rerank("zeta", rows), before)
+                self.assertEqual([c.args[3] for c in scored.call_args_list].count("t1"), 1)
+                self.assertGreater(nimble._skip_until, time.monotonic())
+
+    def test_overflow_then_other_error_returns_baseline(self):
+        rows = [dict(ROWS[0], id=f"r{i}", text=f"t{i}") for i in range(2)]
+        before = copy.deepcopy(rows)
+        errors = iter([self._http_error(400), OSError("down")])
+
+        def score(endpoint, timeout, query, text):
+            if text == "t0":
+                raise next(errors)
+            return 0.5
+
+        with mock.patch.object(nimble, "_score", side_effect=score):
+            self.assertEqual(nimble.rerank("zeta", rows), before)
 
 
 if __name__ == "__main__":
