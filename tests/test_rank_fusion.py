@@ -215,6 +215,51 @@ class RankFusionTests(unittest.TestCase):
         self.assertAlmostEqual(results[1]["score"], 1 / 62)
         self.assertEqual(results[0]["semantic_similarity"], 0.01)
 
+    def test_direct_rrf_lexical_beats_weaker_rank_semantic_and_deduplicates(self):
+        selected = Mock(spec=["search"])
+        lexical = hit("lexical", score=2)
+        selected.search.return_value = [lexical, lexical]
+        vector = Mock()
+        semantic = hit(point_id("semantic"), path="semantic.md", score=0.1)
+        vector.search.return_value = [hit(point_id("first"), score=0.2), semantic, semantic]
+        with (
+            patch.dict(os.environ, {"UNIFIED_FUSION_MODE": "rrf"}),
+            patch.object(server.embedder, "embed", return_value=[1]),
+        ):
+            rows = server.hybrid_search("unseen", 10, selected, vector)
+        self.assertEqual(len(rows), 3)
+        by_path = {row["path"]: row for row in rows}
+        self.assertGreater(by_path["lexical.md"]["score"], by_path["semantic.md"]["score"])
+        self.assertAlmostEqual(by_path["lexical.md"]["score"], 1 / 61)
+        self.assertAlmostEqual(by_path["semantic.md"]["score"], 1 / 62)
+
+    def test_legacy_preserves_duplicate_scoring(self):
+        selected = Mock(spec=["search"])
+        lexical = hit("lexical", score=2)
+        selected.search.return_value = [lexical, lexical]
+        with patch.dict(os.environ, {"UNIFIED_FUSION_MODE": "legacy"}):
+            rows = server.hybrid_search("unseen", 10, selected, None)
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(rows[0]["score"], 1 / 61 + 1 / 62)
+
+    def test_direct_rrf_exact_match_wins_and_point_identity_merges(self):
+        selected = Mock(spec=["search"])
+        selected.search.return_value = [hit("match", text="precise phrase", score=1)]
+        vector = Mock()
+        vector.search.return_value = [
+            hit(point_id("other"), score=0.99),
+            hit(point_id("match"), score=0.2),
+        ]
+        with (
+            patch.dict(os.environ, {"UNIFIED_FUSION_MODE": "rrf"}),
+            patch.object(server.embedder, "embed", return_value=[1]),
+        ):
+            rows = server.hybrid_search("precise phrase", 10, selected, vector)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["path"], "match.md")
+        self.assertTrue(rows[0]["exact_match"])
+        self.assertAlmostEqual(rows[0]["semantic_similarity"], 0.2)
+
     def test_rrf_vector_fallback_disclosed_without_query_in_logs(self):
         selected = Mock(spec=["search"])
         selected.search.return_value = [hit("lexical", score=1)]

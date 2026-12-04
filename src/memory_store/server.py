@@ -246,9 +246,18 @@ def _current_mail_vectors(selected_store, hits):
     return current
 
 
+def fusion_mode():
+    mode = os.getenv("UNIFIED_FUSION_MODE", "legacy").strip().lower()
+    if mode not in {"legacy", "rrf"}:
+        raise ValueError("UNIFIED_FUSION_MODE must be legacy or rrf")
+    return mode
+
+
 def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFAULT_VECTOR):
     _search_state.lexical_fallback = False
-    rank_fusion = getattr(_search_state, "rank_fusion", False)
+    rank_fusion = getattr(_search_state, "rank_fusion", None)
+    if rank_fusion is None:
+        rank_fusion = fusion_mode() == "rrf"
     selected_store = selected_store or store
     selected_vector_store = (
         vector_store if selected_vector_store is _DEFAULT_VECTOR else selected_vector_store
@@ -281,7 +290,12 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
     max_lexical_evidence = max((max(0.0, row.get("score", 0.0)) for row in lexical), default=0)
     # SQLite rows carry raw chunk IDs while Qdrant hits carry UUID5 point IDs;
     # key lexical rows by their point ID so both backends fuse on one identity.
+    seen_lexical = set()
     for rank, row in enumerate(lexical):
+        identity = point_id(row["id"])
+        if rank_fusion and identity in seen_lexical:
+            continue
+        seen_lexical.add(identity)
         score = 1 / (RRF_K + rank + 1)
         item = merged.setdefault(
             point_id(row["id"]),
@@ -302,7 +316,12 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
     # Typo-tolerant candidates are kept distinct from true lexical evidence:
     # they can improve recall/ranking but must not silently turn a weak match
     # into a confident one.
+    seen_fuzzy = set()
     for rank, row in enumerate(fuzzy):
+        identity = point_id(row["id"])
+        if rank_fusion and identity in seen_fuzzy:
+            continue
+        seen_fuzzy.add(identity)
         # Rank-based, same scale as the lexical/semantic contributions, so a
         # typo candidate can never outweigh an exact or lexical match.
         fuzzy_rank_score = FUZZY_RANK_WEIGHT / (RRF_K + rank + 1)
@@ -328,7 +347,11 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
         if rank_fusion:
             item.setdefault("engine_ranks", {})["fuzzy"] = rank + 1
         item["score"] += fuzzy_rank_score
+    seen_semantic = set()
     for rank, row in enumerate(semantic):
+        if rank_fusion and row["id"] in seen_semantic:
+            continue
+        seen_semantic.add(row["id"])
         score = 1 / (RRF_K + rank + 1)
         item = merged.setdefault(
             row["id"],
@@ -547,10 +570,8 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
         if mail_store is None:
             raise LookupError("mail is not configured")
         coverage = dict.fromkeys((*COVERAGE_SOURCES, "mail"), "not_searched")
-        mode = os.getenv("UNIFIED_FUSION_MODE", "legacy").strip().lower()
-        if mode not in {"legacy", "rrf"}:
-            raise ValueError("UNIFIED_FUSION_MODE must be legacy or rrf")
-        previous_mode = getattr(_search_state, "rank_fusion", False)
+        mode = fusion_mode()
+        previous_mode = getattr(_search_state, "rank_fusion", None)
         try:
             _search_state.rank_fusion = mode == "rrf"
             try:
@@ -619,9 +640,7 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
     if scope == "documents" and not documents_store:
         raise LookupError("documents are not configured")
 
-    mode = os.getenv("UNIFIED_FUSION_MODE", "legacy").strip().lower()
-    if mode not in {"legacy", "rrf"}:
-        raise ValueError("UNIFIED_FUSION_MODE must be legacy or rrf")
+    mode = fusion_mode()
     lanes = []
     warnings = []
     merged: dict[str, dict] = {}
@@ -647,7 +666,7 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
     for name, selected_store, selected_vector_store, is_archive, is_document in backends:
         _search_state.lexical_fallback = False
         try:
-            previous_mode = getattr(_search_state, "rank_fusion", False)
+            previous_mode = getattr(_search_state, "rank_fusion", None)
             _search_state.rank_fusion = mode == "rrf"
             try:
                 rows = hybrid_search(query, limit * 3, selected_store, selected_vector_store)
@@ -1138,7 +1157,7 @@ class Handler(BaseHTTPRequestHandler):
             payload.update(
                 results=results,
                 coverage=coverage,
-                fusion=os.getenv("UNIFIED_FUSION_MODE", "legacy").strip().lower(),
+                fusion=fusion_mode(),
             )
             if degraded:
                 payload["degraded"] = degraded
