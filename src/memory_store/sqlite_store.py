@@ -44,7 +44,7 @@ _BILINGUAL_TERMS = {word: other for a, b in _BILINGUAL_PAIRS for word, other in 
 
 def _lexical_terms(query, expand=False):
     """Keep original FTS terms and append exact curated translations once."""
-    terms = [term.replace('"', '') for term in query.split() if term]
+    terms = [term.replace('"', "") for term in query.split() if term]
     if expand:
         seen = {term.casefold() for term in terms}
         for term in tuple(terms):
@@ -110,8 +110,10 @@ class SQLiteStore:
         self.enable_fuzzy = enable_fuzzy
         self.doc_metadata = doc_metadata
         self.bilingual_expansion = (
-            os.getenv("LEXICAL_BILINGUAL_EXPANSION", "").strip().lower() in {"1", "true", "yes", "on"}
-            if bilingual_expansion is None else bilingual_expansion
+            os.getenv("LEXICAL_BILINGUAL_EXPANSION", "").strip().lower()
+            in {"1", "true", "yes", "on"}
+            if bilingual_expansion is None
+            else bilingual_expansion
         )
         # Upper bound on how long a search waits for a file lock held by a
         # long-running writer before failing fast with ``OperationalError``.

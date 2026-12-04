@@ -597,6 +597,22 @@ class RankFusionTests(unittest.TestCase):
         self.assertEqual(results[0]["engine_ranks"], {"fuzzy": 1})
         self.assertTrue(results[0]["fuzzy_match"])
 
+    def test_rrf_fuzzy_lane_skips_duplicate_identities(self):
+        selected = Mock(spec=["search", "search_fuzzy"])
+        selected.search.return_value = []
+        duplicate = hit("typo", fuzzy_terms=["sensor"])
+        selected.search_fuzzy.return_value = [duplicate, duplicate]
+        vector = Mock()
+        vector.search.return_value = []
+        with (
+            patch.object(server._search_state, "rank_fusion", True, create=True),
+            patch.object(server.embedder, "embed", return_value=[1]),
+        ):
+            results = server.hybrid_search("sensor", 5, selected, vector)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["engine_ranks"], {"fuzzy": 1})
+        self.assertAlmostEqual(results[0]["fuzzy_score"], server.FUZZY_RANK_WEIGHT / 61)
+
     def test_access_log_message_includes_client_and_argument(self):
         handler = Mock(address_string=Mock(return_value="127.0.0.1"))
         with self.assertLogs("memory_store", level="INFO") as logs:
