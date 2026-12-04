@@ -760,8 +760,12 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
             if id(row) not in seen:
                 candidates.append(row)
                 seen.add(id(row))
-        reranked = nimble_rerank(query, candidates)
-        if [id(row) for row in reranked] == [id(row) for row in candidates]:
+        # Opt-in "fused" stage reranks the final fused order instead of lane slots.
+        fused_stage = os.getenv("NIMBLE_RERANK_STAGE", "lanes").strip().lower() == "fused"
+        reranked = candidates if fused_stage else nimble_rerank(query, candidates)
+        if fused_stage:
+            results = nimble_rerank(query, canonical)
+        elif [id(row) for row in reranked] == [id(row) for row in candidates]:
             # Disabled, fallback, and no-op reranking must preserve true ranks.
             # Reuse the first fusion rather than repeating identity/group work.
             results = canonical

@@ -295,6 +295,7 @@ class NimbleUnitTests(unittest.TestCase):
         "NIMBLE_RERANK_MAX_CANDIDATES",
         "NIMBLE_RERANK_COOLDOWN",
         "NIMBLE_RERANK_KEEP_ALIVE",
+        "NIMBLE_RERANK_CONCURRENCY",
     )
 
     def setUp(self):
@@ -469,6 +470,69 @@ class NimbleUnitTests(unittest.TestCase):
                 nimble, "_score", side_effect=AssertionError("should not score")
             ):
                 self.assertEqual(nimble.rerank("zeta", candidates), before)
+
+    def _many(self, n):
+        return [dict(ROWS[0], id=f"r{i}", text=f"t{i}", path=f"r{i}.md") for i in range(n)]
+
+    def test_candidate_cap_defaults_to_ten_and_opts_in_up_to_fifty(self):
+        self.assertEqual(nimble.settings()[2], 10)
+        for value, expected in (("30", 30), ("50", 50), ("99", 50), ("0", 1)):
+            with self.subTest(value=value):
+                os.environ["NIMBLE_RERANK_MAX_CANDIDATES"] = value
+                self.assertEqual(nimble.settings()[2], expected)
+
+    def test_concurrency_defaults_to_sequential_and_is_clamped(self):
+        self.assertEqual(nimble.concurrency(), 1)
+        for value, expected in (("4", 4), ("16", 4), ("0", 1), ("nope", 1)):
+            with self.subTest(value=value):
+                os.environ["NIMBLE_RERANK_CONCURRENCY"] = value
+                self.assertEqual(nimble.concurrency(), expected)
+
+    def test_parallel_scoring_keeps_order_and_bounds_workers(self):
+        os.environ["NIMBLE_RERANK_CONCURRENCY"] = "4"
+        os.environ["NIMBLE_RERANK_MAX_CANDIDATES"] = "30"
+        rows = self._many(30)
+        active, peak, lock = [0], [0], nimble.threading.Lock()
+
+        def score(endpoint, timeout, query, text):
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            time.sleep(0.02)
+            with lock:
+                active[0] -= 1
+            return int(text[1:]) / 100  # Higher index scores higher.
+
+        with mock.patch.object(nimble, "_score", side_effect=score) as scored:
+            reranked = nimble.rerank("zeta", rows)
+        self.assertEqual(scored.call_count, 30)
+        self.assertEqual([r["id"] for r in reranked], [f"r{i}" for i in reversed(range(30))])
+        self.assertLessEqual(peak[0], 4)
+        self.assertGreater(peak[0], 1)
+
+    def test_parallel_failure_or_deadline_returns_baseline(self):
+        os.environ["NIMBLE_RERANK_CONCURRENCY"] = "4"
+        os.environ["NIMBLE_RERANK_TIMEOUT"] = "0.2"
+        rows = self._many(8)
+        before = copy.deepcopy(rows)
+
+        def failing(endpoint, timeout, query, text):
+            if text == "t5":
+                raise OSError("down")
+            return 0.5
+
+        def slow(endpoint, timeout, query, text):
+            time.sleep(0.5 if text == "t3" else 0)
+            return 0.5
+
+        for side_effect in (failing, slow):
+            with self.subTest(case=side_effect.__name__):
+                nimble._reset_state()
+                started = time.monotonic()
+                with mock.patch.object(nimble, "_score", side_effect=side_effect):
+                    self.assertEqual(nimble.rerank("zeta", rows), before)
+                self.assertLess(time.monotonic() - started, 0.45)
+                self.assertGreater(nimble._skip_until, time.monotonic())
 
 
 if __name__ == "__main__":
