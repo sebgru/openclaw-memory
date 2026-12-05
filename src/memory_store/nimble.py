@@ -215,8 +215,9 @@ def _score_all(endpoint, deadline, query, selected):
         )
         for future in done:
             # A worker failure stops the wait early; report it rather than the deadline.
-            if future.exception() is not None:
-                raise future.exception()
+            error = future.exception()
+            if error is not None:
+                raise error
         if pending:
             raise RerankError("total scoring deadline exceeded")
         return [future.result() for future in futures]
