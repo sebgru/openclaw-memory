@@ -39,6 +39,14 @@ For a tiered memory layout, including a separate historical session archive and 
 | `ARCHIVE_SQLITE_PATH` | `archive.db` | SQLite database for the archive index |
 | `ARCHIVE_QDRANT_COLLECTION` | `memory-archive` | Qdrant collection for the archive index |
 | `LEXICAL_BILINGUAL_EXPANSION` | unset | Set to `true` to append curated, exact-word German/English translations to broad FTS queries; exact, fuzzy and semantic searches retain the original query. This can change lexical ranking and recall. |
+| `CROSSLINGUAL_QUERY` | `true` | For German or English unified queries, builds a translated variant (curated DE↔EN lexicon with German compound splitting, e.g. `Leasingvertrag` → `lease contract`) and runs it as an extra lexical pass whose hits are RRF-fused (k=60) into the lane. Lexicon-produced German words of 5+ letters are prefix-matched (`leasing*`). Set `false` to disable |
+| `CROSSLINGUAL_LANES` | `main,documents` | Unified lanes that receive the translated pass |
+| `CROSSLINGUAL_WEIGHT` | `1.0` | RRF weight of the translated pass, clamped to 0..1 |
+| `CROSSLINGUAL_LLM` | `false` | Translate the variant with the local translation model (same client and local-host allowlist as mail dual-language search) instead of the lexicon; falls back to the lexicon on any error or timeout |
+| `CROSSLINGUAL_LLM_URL` / `CROSSLINGUAL_LLM_MODEL` / `CROSSLINGUAL_LLM_TIMEOUT` | `http://ollama-rerank:11434` / `qwen2.5vl:3b` / `0.8` | Local endpoint, model and timeout (seconds) for `CROSSLINGUAL_LLM` |
+| `PERSONAL_FACT_BOOST` | `true` | When a query asks for a personal fact (family, birthday, preference, address, health …; DE and EN), moves the best chunk of each `PERSONAL_FACT_PATHS` file up to `PERSONAL_FACT_RANK` in the main lane before rerank, fetching it with a path-restricted lexical pass if absent. Non-personal queries are unchanged |
+| `PERSONAL_FACT_PATHS` | `USER.md,MEMORY.md` | Files eligible for the personal-fact boost (one chunk per file) |
+| `PERSONAL_FACT_RANK` | `3` | Target 1-based rank for boosted chunks; rows already at or above it are not moved |
 | `UNIFIED_FUSION_MODE` | `legacy` | `rrf` enables rank-only within/across-scope fusion (including per-corpus search endpoints), tier prior, metadata adjustments and canonical dedup; see [Rank fusion](docs/RANK_FUSION.md). Legacy remains default pending owner-labelled evaluation and consumer audit; tier rank offsets are 0/1/2/4 |
 | `PROMPT_MIN_RELEVANCE` | `0.2` | Minimum normalized evidence score for `profile=prompt` |
 | `PROMPT_MEMORY_QUOTA` | `3` | Maximum memory results in the prompt profile |
@@ -96,7 +104,10 @@ both modes, including malformed HTTP requests.
 
 Unified responses include `fusion: "legacy"|"rrf"`; `score` is an opaque ordering key and is not comparable across modes. Low confidence is computed before profile quotas and result truncation only in RRF mode. Unified search supports an opt-in [rank fusion mode](docs/RANK_FUSION.md). Add
 `debug=1` to return numeric engine, candidate-legacy, pre/post-fusion and post-profile ranks in each result's `fusion_debug`
-field in that mode. Queries and candidate text are not logged by this path.
+field in that mode. Queries and candidate text are not logged by this path. With `debug=1`, unified responses also
+include `query_rewrite` (source/target language, method, variant text, prefix terms, translated words) when a
+cross-lingual variant was used, and `personal_fact` (`detected`, `reason`, `boost`, paths, rank); boosted rows carry
+`personal_fact_boost: {from_rank, to_rank}` (inside `fusion_debug` in RRF mode).
 
 - `POST /index` scans and incrementally indexes Markdown files; response includes added, changed, removed, and unchanged counts.
 - `GET /search?q=...&limit=10` returns ranked results combining FTS5 and vector scores.

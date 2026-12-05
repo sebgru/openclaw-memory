@@ -1,0 +1,307 @@
+"""Cross-lingual query variant and personal-fact boost (synthetic fixtures only)."""
+
+import os
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
+from memory_store import crosslingual, server
+from memory_store.crosslingual import (
+    apply_personal_boost,
+    detect_query_language,
+    lexicon_variant,
+    merge_translated,
+    personal_query,
+    query_variant,
+    split_compound,
+)
+from memory_store.sqlite_store import SQLiteStore
+
+CLEAN_ENV = {
+    key: value
+    for key, value in os.environ.items()
+    if not key.startswith(("CROSSLINGUAL_", "PERSONAL_FACT_", "NIMBLE_", "UNIFIED_FUSION"))
+}
+
+
+def row(path, score=1.0, line=1, text=None, **kwargs):
+    return {
+        "id": path,
+        "path": path,
+        "heading": "H",
+        "text": text or "text " + path,
+        "line": line,
+        "score": score,
+        **kwargs,
+    }
+
+
+class CompoundSplitTests(unittest.TestCase):
+    def test_splits_known_heads_with_and_without_fugen(self):
+        self.assertEqual(split_compound("Leasingvertrag"), ("leasing", "vertrag"))
+        # Fugen-s: "Versicherung" + s + "vertrag".
+        self.assertEqual(split_compound("Versicherungsvertrag"), ("versicherung", "vertrag"))
+        self.assertEqual(split_compound("Baufinanzierung"), ("baufinanzierung",))
+
+    def test_unknown_parts_do_not_split(self):
+        self.assertIsNone(split_compound("Zinsbindungxyz"))
+        self.assertIsNone(split_compound("abc"))
+
+
+class VariantTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.dict(os.environ, CLEAN_ENV, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_language_detection(self):
+        self.assertEqual(detect_query_language("which car do we lease at the moment")[0], "en")
+        self.assertEqual(detect_query_language("Wann läuft der Leasingvertrag aus")[0], "de")
+        # Shared/entity-only tokens give no evidence either way.
+        self.assertIsNone(detect_query_language("nimble rerank timeout")[0])
+        self.assertIsNone(detect_query_language("DeepSeek V3")[0])
+
+    def test_german_compound_translates_to_english(self):
+        variant = lexicon_variant("Wann läuft der Leasingvertrag aus?")
+        self.assertEqual((variant.source, variant.target), ("de", "en"))
+        self.assertIn("lease", variant.terms)
+        self.assertIn("contract", variant.terms)
+        self.assertEqual(variant.prefix_terms, [])
+
+    def test_english_query_gets_german_prefix_terms(self):
+        variant = lexicon_variant("which car do we lease at the moment")
+        self.assertEqual(variant.target, "de")
+        self.assertIn("auto", variant.terms)
+        self.assertIn("leasing", variant.prefix_terms)
+        # Kept original words are never widened to prefixes.
+        restart = lexicon_variant("what is the gateway restart procedure")
+        self.assertEqual(restart.prefix_terms, ["neustart"])
+
+    def test_mortgage_and_entity_preservation(self):
+        variant = lexicon_variant("mortgage loan for the house financing")
+        for term in ("hypothek", "kredit", "darlehen", "haus"):
+            self.assertIn(term, variant.terms)
+        n21 = lexicon_variant("Korrektur der DeepSeek-Modell-ID in den Fallbacks")
+        self.assertEqual(n21.target, "en")
+        for term in ("correction", "DeepSeek", "model", "ID", "Fallbacks"):
+            self.assertIn(term, n21.terms)
+
+    def test_no_variant_without_translation(self):
+        self.assertIsNone(lexicon_variant("nimble rerank timeout"))
+        self.assertIsNone(lexicon_variant(""))
+
+    def test_env_switch_and_debug_payload(self):
+        with patch.dict(os.environ, {"CROSSLINGUAL_QUERY": "0"}):
+            self.assertIsNone(query_variant("Dashboard Präferenz gehostet"))
+        debug = query_variant("Dashboard Präferenz gehostet").debug()
+        self.assertEqual(debug["method"], "lexicon")
+        self.assertEqual(debug["source_language"], "de")
+        self.assertIn("preference", debug["variant"])
+
+    def test_llm_path_falls_back_to_lexicon(self):
+        with (
+            patch.dict(os.environ, {"CROSSLINGUAL_LLM": "1"}),
+            patch("memory_store.mail_dual._request", side_effect=TimeoutError),
+        ):
+            variant = query_variant("Dashboard Präferenz gehostet")
+        self.assertEqual(variant.method, "lexicon")
+        with (
+            patch.dict(os.environ, {"CROSSLINGUAL_LLM": "1"}),
+            patch("memory_store.mail_dual._request", return_value="hosted dashboard preference"),
+        ):
+            variant = query_variant("Dashboard Präferenz gehostet")
+        self.assertEqual(variant.method, "llm")
+        self.assertEqual(variant.text, "hosted dashboard preference")
+
+    def test_variant_and_detection_stay_fast(self):
+        queries = [
+            "Korrektur der DeepSeek-Modell-ID in den Fallbacks",
+            "which car do we lease at the moment",
+            "mortgage loan for the house financing",
+        ]
+        started = time.perf_counter()
+        for _ in range(100):
+            for query in queries:
+                query_variant(query)
+                personal_query(query)
+        per_query_ms = (time.perf_counter() - started) * 1000 / 300
+        self.assertLess(per_query_ms, 10)
+
+
+class MergeTests(unittest.TestCase):
+    def test_translated_hits_fuse_and_agreement_ranks_first(self):
+        original = [row("a.md", 3), row("b.md", 2), row("c.md", 1)]
+        translated = [row("c.md", 9), row("d.md", 8)]
+        merged = merge_translated(original, translated, 10)
+        self.assertEqual([r["path"] for r in merged], ["c.md", "a.md", "b.md", "d.md"])
+        self.assertEqual(merged[0]["engine_ranks"], {"translated": 1})
+        self.assertGreater(merged[0]["score"], 1)
+        self.assertEqual(merged[3]["engine_ranks"], {"translated": 2})
+        self.assertNotIn("translated_rank", merged[0])
+        self.assertNotIn("engine_ranks", original[2])
+
+    def test_weight_and_limit(self):
+        original = [row("a.md")]
+        translated = [row("b.md")]
+        self.assertEqual(
+            [r["path"] for r in merge_translated(original, translated, 10, 0.5)],
+            ["a.md", "b.md"],
+        )
+        self.assertEqual(len(merge_translated(original, translated, 1)), 1)
+
+
+class PersonalTests(unittest.TestCase):
+    def test_positive_queries(self):
+        for query in (
+            "hosted dashboard preference",
+            "Dashboard Präferenz gehostet",
+            "Wie alt ist meine Tochter?",
+            "my wife's birthday",
+            "Lieblingsessen von Anna",
+            "what is my blood type",
+            "where do we live",
+        ):
+            self.assertTrue(personal_query(query)[0], query)
+
+    def test_negative_queries(self):
+        for query in (
+            "nimble rerank timeout",
+            "how do I make the cron job work",
+            "Korrektur der DeepSeek-Modell-ID in den Fallbacks",
+            "which car do we lease at the moment",
+            "gateway restart procedure",
+            "Rechnung Stromanbieter 2025",
+        ):
+            self.assertFalse(personal_query(query)[0], query)
+
+    def test_settings(self):
+        with patch.dict(os.environ, CLEAN_ENV, clear=True):
+            self.assertEqual(
+                crosslingual.personal_settings(), {"paths": ["USER.md", "MEMORY.md"], "rank": 3}
+            )
+        with patch.dict(os.environ, {**CLEAN_ENV, "PERSONAL_FACT_BOOST": "off"}, clear=True):
+            self.assertIsNone(crosslingual.personal_settings())
+        with patch.dict(os.environ, {**CLEAN_ENV, "PERSONAL_FACT_RANK": "0"}, clear=True):
+            self.assertEqual(crosslingual.personal_settings()["rank"], 1)
+
+    def test_boost_is_bounded_and_ordered(self):
+        rows = [row(f"r{i}.md", 10 - i) for i in range(6)]
+        rows.insert(5, row("USER.md", 0.1))
+        rows.append(row("MEMORY.md", 0.05))
+        rows.append(row("USER.md", 0.01, line=9))
+        boosted = apply_personal_boost(rows, ["USER.md", "MEMORY.md"], 3)
+        paths = [r["path"] for r in boosted]
+        self.assertEqual(paths[:5], ["r0.md", "r1.md", "USER.md", "MEMORY.md", "r2.md"])
+        self.assertEqual(boosted[2]["personal_fact_boost"], {"from_rank": 6, "to_rank": 3})
+        self.assertEqual(boosted[3]["personal_fact_boost"], {"from_rank": 8, "to_rank": 4})
+        # Only the best chunk per file moves.
+        self.assertEqual(boosted[-1]["line"], 9)
+        self.assertNotIn("personal_fact_boost", boosted[-1])
+        self.assertGreaterEqual(boosted[2]["score"], boosted[3]["score"])
+
+    def test_boost_keeps_rows_already_high(self):
+        rows = [row("USER.md"), row("a.md")]
+        self.assertEqual(apply_personal_boost(rows, ["USER.md"], 3), rows)
+        self.assertEqual(apply_personal_boost([], ["USER.md"], 3), [])
+
+
+class ServerIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.dict(os.environ, {**CLEAN_ENV, "UNIFIED_FUSION_MODE": "rrf"}, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.store = SQLiteStore()
+        self.addCleanup(self.store.close)
+        files = {
+            "documents/Auto/Leasingvertrag.md": "Leasingvertrag BMW Laufzeit 36 Monate",
+            "notes/cars.md": "Notizen zu Reifen und Werkstatt",
+            "USER.md": "Sebastian bevorzugt gehostete Dashboards auf Cloudflare",
+            "notes/dashboard.md": "dashboard dashboard dashboard widget layout",
+        }
+        for path, text in files.items():
+            self.store.upsert_file(path, "digest", [(path, "H", text, 1)])
+        for name, value in (
+            ("store", self.store),
+            ("vector_store", None),
+            ("archive_store", None),
+            ("documents_store", None),
+            ("nimble_rerank", lambda query, rows: rows),
+        ):
+            patcher = patch.object(server, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def search(self, query, **kwargs):
+        results, *_ = server.unified_search_with_coverage(
+            query, 5, "main", "tool", debug=True, **kwargs
+        )
+        return results
+
+    def test_english_query_finds_german_compound_through_translated_pass(self):
+        paths = [r["path"] for r in self.search("which car do we lease at the moment")]
+        self.assertIn("documents/Auto/Leasingvertrag.md", paths)
+        self.assertEqual(server._search_state.query_rewrite["target_language"], "de")
+        with patch.dict(os.environ, {"CROSSLINGUAL_QUERY": "0"}):
+            off = [r["path"] for r in self.search("which car do we lease at the moment")]
+        self.assertNotIn("documents/Auto/Leasingvertrag.md", off)
+        self.assertIsNone(server._search_state.query_rewrite)
+
+    def test_translated_pass_failure_keeps_original_lane(self):
+        variant = query_variant("which car do we lease at the moment")
+        original = [row("a.md")]
+        with patch.object(server, "_lexical_pass", side_effect=RuntimeError):
+            self.assertEqual(
+                server._with_translated_pass(original, variant, 5, self.store), original
+            )
+
+    def test_personal_query_injects_and_boosts_user_md(self):
+        for index in range(6):
+            path = f"notes/hosted-{index}.md"
+            text = "hosted dashboard preference " * (6 - index)
+            self.store.upsert_file(path, "digest", [(path, "H", text, 1)])
+        results = self.search("hosted dashboard preference")
+        self.assertEqual(results[2]["path"], "USER.md")
+        self.assertEqual(results[2]["fusion_debug"]["personal_fact_boost"]["to_rank"], 3)
+        state = server._search_state.personal_fact
+        self.assertTrue(state["detected"])
+        self.assertTrue(state["boost"])
+        with patch.dict(os.environ, {"PERSONAL_FACT_BOOST": "0"}):
+            off = [r["path"] for r in self.search("hosted dashboard preference")]
+        self.assertNotIn("USER.md", off[:3])
+        self.assertFalse(server._search_state.personal_fact["boost"])
+
+    def test_non_personal_query_is_not_boosted(self):
+        results = self.search("dashboard widget layout")
+        self.assertNotIn("USER.md", [r["path"] for r in results[:1]])
+        self.assertFalse(any("personal_fact_boost" in r.get("fusion_debug", {}) for r in results))
+        self.assertFalse(server._search_state.personal_fact["detected"])
+
+    def test_debug_payload_exposes_rewrite_and_personal_fact(self):
+        import json
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        from threading import Thread
+        from urllib.parse import quote
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        with patch.object(server, "TOKEN", "", create=True):
+            conn = HTTPConnection("127.0.0.1", httpd.server_port, timeout=10)
+            query = quote("Dashboard Präferenz gehostet")
+            conn.request("GET", f"/unified/search?q={query}&scope=main&debug=1")
+            payload = json.loads(conn.getresponse().read())
+            conn.request("GET", f"/unified/search?q={query}&scope=main")
+            plain = json.loads(conn.getresponse().read())
+        self.assertEqual(payload["query_rewrite"]["source_language"], "de")
+        self.assertTrue(payload["personal_fact"]["detected"])
+        self.assertNotIn("query_rewrite", plain)
+        self.assertNotIn("personal_fact", plain)
+
+
+if __name__ == "__main__":
+    unittest.main()
