@@ -20,7 +20,9 @@ from .indexer import Indexer
 from .mail_dual import merge as merge_mail_queries
 from .mail_dual import translate as translate_mail_query
 from .maintenance import database_availability, verify_database
+from .nimble import last_status as nimble_last_status
 from .nimble import rerank as nimble_rerank
+from .nimble import reset_status as nimble_reset_status
 from .promotion import PromotionError, candidates, promote
 from .qdrant import QdrantStore, point_id
 from .sqlite_store import SQLiteStore
@@ -1129,6 +1131,7 @@ class Handler(BaseHTTPRequestHandler):
             if profile not in {"tool", "prompt"}:
                 return self.send_json(400, {"error": "profile must be one of tool, prompt"})
             _search_state.low_confidence = None
+            nimble_reset_status()
             debug = params.get("debug", ["0"])[0] == "1"
             try:
                 # Keep the long-standing three-argument call shape for the
@@ -1167,6 +1170,10 @@ class Handler(BaseHTTPRequestHandler):
                 payload["degraded"] = degraded
             if warnings:
                 payload["warnings"] = warnings
+            rerank_status = nimble_last_status()
+            # Default-off deployments keep their payload unchanged.
+            if rerank_status is not None and rerank_status["status"] != "disabled":
+                payload["rerank"] = rerank_status
             confidence = getattr(_search_state, "low_confidence", None)
             if confidence if confidence is not None else is_low_confidence(results):
                 payload["low_confidence"] = True

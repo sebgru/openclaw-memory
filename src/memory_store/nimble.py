@@ -32,6 +32,8 @@ DEFAULT_COOLDOWN, MIN_COOLDOWN, MAX_COOLDOWN = 30.0, 5.0, 300.0
 _state_lock = threading.Lock()
 _skip_until = 0.0
 _warming = False
+# Per-request outcome of the last rerank() call on this thread (see last_status()).
+_status = threading.local()
 
 
 class RerankError(Exception):
@@ -211,6 +213,11 @@ def _score_all(endpoint, deadline, query, selected):
         done, pending = concurrent.futures.wait(
             futures, timeout=deadline, return_when=concurrent.futures.FIRST_EXCEPTION
         )
+        for future in done:
+            # A worker failure stops the wait early; report it rather than the deadline.
+            error = future.exception()
+            if error is not None:
+                raise error
         if pending:
             raise RerankError("total scoring deadline exceeded")
         return [future.result() for future in futures]
@@ -264,10 +271,38 @@ def _fail_fast(endpoint, query, selected):
                 _warming = False
 
 
+def last_status():
+    """Outcome of this thread's last rerank() call, or None if it never ran or was reset."""
+    return getattr(_status, "value", None)
+
+
+def reset_status():
+    _status.value = None
+
+
+def _record(status, candidates=0, started=None, reason=None):
+    value = {"status": status, "candidates": candidates}
+    if started is not None:
+        value["ms"] = round((time.monotonic() - started) * 1000)
+    if reason:
+        value["reason"] = reason
+    _status.value = value
+
+
+def _is_deadline(exc):
+    if isinstance(exc, TimeoutError) or "deadline" in str(exc):
+        return True
+    return isinstance(getattr(exc, "reason", None), TimeoutError)
+
+
 def rerank(query, results):
     """Reorder bounded non-exact candidates; any failure returns baseline intact."""
     config = settings()
-    if config is None or len(results) < 2:
+    if config is None:
+        _record("disabled")
+        return results
+    if len(results) < 2:
+        _record("skipped", len(results))
         return results
     endpoint, deadline, cap = config
     baseline = list(results)
@@ -278,17 +313,30 @@ def rerank(query, results):
         item for item in baseline if not item.get("exact_match") and id(item) not in selected_ids
     ]
     if not selected:
+        _record("skipped")
         return baseline
     if len(selected) < 2:
+        _record("skipped", len(selected))
         return exact + selected + remaining_non_exact
     if time.monotonic() < _skip_until:
+        _record("cooldown", len(selected))
         return baseline
+    started = time.monotonic()
     try:
         scores = _score_all(endpoint, deadline, query, selected)
-    except Exception:  # noqa: BLE001 - no partial ordering may escape
+    except Exception as exc:  # noqa: BLE001 - no partial ordering may escape
+        reason = "deadline" if _is_deadline(exc) else "error"
+        _record("failed", len(selected), started, reason)
+        logger.warning(
+            "Nimble rerank failed (%s, %s) after %d ms; returning baseline and cooling down",
+            reason,
+            type(exc).__name__,
+            _status.value["ms"],
+        )
         _fail_fast(endpoint, query, selected)
         return baseline
 
+    _record("applied", len(selected), started)
     selected_sorted = [
         item
         for _, item in sorted(enumerate(selected), key=lambda pair: (-scores[pair[0]], pair[0]))

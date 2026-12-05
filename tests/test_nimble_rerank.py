@@ -179,11 +179,15 @@ class NimbleRerankTests(unittest.TestCase):
     def ids(self, payload):
         return [r["path"][0] for r in payload["results"]]
 
+    def without_rerank(self, payload):
+        return {k: v for k, v in payload.items() if k != "rerank"}
+
     def test_default_off_makes_no_calls_and_matches_baseline(self):
         status, baseline = self.search()
         self.assertEqual(status, 200)
         self.assertEqual(Stub.calls, 0)
         self.assertEqual(self.ids(baseline), ["a", "b", "c", "d"])
+        self.assertNotIn("rerank", baseline)
         os.environ["NIMBLE_RERANK_URL"] = ""
         self.assertEqual(self.search()[1], baseline)
         self.assertEqual(Stub.calls, 0)
@@ -202,6 +206,9 @@ class NimbleRerankTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(Stub.calls, 3)  # Exact candidate "b" is never sent to Nimble.
         self.assertEqual(self.ids(payload), ["b", "c", "d", "a"])
+        self.assertEqual(payload["rerank"]["status"], "applied")
+        self.assertEqual(payload["rerank"]["candidates"], 3)
+        self.assertIsInstance(payload["rerank"]["ms"], int)
         self.assertEqual([r["model"] for r in self.stub.requests], ["nimble:9b"] * 3)
         self.assertTrue(
             all(request["state"].startswith("Query:\n") for request in self.stub.requests)
@@ -235,6 +242,7 @@ class NimbleRerankTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(self.ids(payload), ["b", "a"])
         self.assertEqual(Stub.calls, 0)
+        self.assertEqual(payload["rerank"], {"status": "skipped", "candidates": 1})
 
     def test_candidate_cap_and_unscored_tail(self):
         os.environ["NIMBLE_RERANK_MAX_CANDIDATES"] = "2"
@@ -252,10 +260,18 @@ class NimbleRerankTests(unittest.TestCase):
                 nimble._reset_state()
                 Stub.mode, Stub.calls = mode, 0
                 started = time.monotonic()
-                status, payload = self.search()
+                with self.assertLogs("memory_store.nimble", "WARNING"):
+                    status, payload = self.search()
                 self.assertLess(time.monotonic() - started, 0.55)
                 self.assertEqual(status, 200)
-                self.assertEqual(payload, baseline)
+                self.assertEqual(self.without_rerank(payload), baseline)
+                self.assertEqual(payload["rerank"]["status"], "failed")
+                expected = "deadline" if mode == "timeout" else "error"
+                self.assertEqual(payload["rerank"]["reason"], expected)
+                # The next request inside the cooldown window is labelled as such.
+                status, payload = self.search()
+                self.assertEqual(self.without_rerank(payload), baseline)
+                self.assertEqual(payload["rerank"]["status"], "cooldown")
 
     def test_transport_error_falls_back(self):
         _, baseline = self.search()
@@ -263,7 +279,9 @@ class NimbleRerankTests(unittest.TestCase):
         self.stub.server_close()
         try:
             self.enable()
-            self.assertEqual(self.search()[1], baseline)
+            payload = self.search()[1]
+            self.assertEqual(self.without_rerank(payload), baseline)
+            self.assertEqual(payload["rerank"]["status"], "failed")
         finally:
             type(self).stub = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
             type(self).stub.requests = []
@@ -327,6 +345,26 @@ class NimbleUnitTests(unittest.TestCase):
                         self.assertEqual(nimble.rerank("zeta", ROWS), before)
             os.environ.pop(name, None)
         self.assertEqual(nimble.settings(), (self.ENDPOINT, 3.0, 10))
+
+    def test_status_reports_disabled_skipped_and_reset(self):
+        nimble.reset_status()
+        self.assertIsNone(nimble.last_status())
+        os.environ["NIMBLE_RERANK_URL"] = ""
+        nimble.rerank("zeta", ROWS)
+        self.assertEqual(nimble.last_status(), {"status": "disabled", "candidates": 0})
+        os.environ["NIMBLE_RERANK_URL"] = self.BASE_URL
+        nimble.rerank("zeta", ROWS[:1])
+        self.assertEqual(nimble.last_status(), {"status": "skipped", "candidates": 1})
+
+    def test_status_is_thread_local(self):
+        with mock.patch.object(nimble, "_score", return_value=0.5):
+            nimble.rerank("zeta", ROWS)
+        seen = []
+        worker = Thread(target=lambda: seen.append(nimble.last_status()))
+        worker.start()
+        worker.join()
+        self.assertEqual(seen, [None])
+        self.assertEqual(nimble.last_status()["status"], "applied")
 
     def test_timeout_is_capped_below_caller_deadline(self):
         os.environ["NIMBLE_RERANK_TIMEOUT"] = "60"
@@ -534,6 +572,9 @@ class NimbleUnitTests(unittest.TestCase):
                     self.assertEqual(nimble.rerank("zeta", rows), before)
                 self.assertLess(time.monotonic() - started, 0.45)
                 self.assertGreater(nimble._skip_until, time.monotonic())
+                expected = "error" if side_effect is failing else "deadline"
+                self.assertEqual(nimble.last_status()["status"], "failed")
+                self.assertEqual(nimble.last_status()["reason"], expected)
 
     def test_passage_cap_default_and_bounds(self):
         self.assertEqual(nimble.max_passage_chars(), 4_000)
