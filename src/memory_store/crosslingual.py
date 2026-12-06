@@ -58,6 +58,12 @@ def fold(text: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
 
 
+# Tokens are compared after ``fold``, so stopwords must be folded too ("für" -> "fur").
+_STOPWORDS_DE_FOLDED = frozenset(fold(w) for w in STOPWORDS_DE)
+_STOPWORDS_EN_FOLDED = frozenset(fold(w) for w in STOPWORDS_EN)
+_STOPWORDS_FOLDED = _STOPWORDS_DE_FOLDED | _STOPWORDS_EN_FOLDED
+
+
 def _parse_entries(entries: str):
     de2en: dict[str, list[str]] = {}
     en2de: dict[str, list[str]] = {}
@@ -150,8 +156,8 @@ def detect_query_language(query: str) -> tuple[str | None, dict]:
         key = fold(token)
         if _is_entity(token) or key in _AMBIGUOUS:
             continue
-        in_de = key in STOPWORDS_DE or key in DE_TO_EN
-        in_en = key in STOPWORDS_EN or key in EN_TO_DE
+        in_de = key in _STOPWORDS_DE_FOLDED or key in DE_TO_EN
+        in_en = key in _STOPWORDS_EN_FOLDED or key in EN_TO_DE
         if any(c in token.casefold() for c in "äöüß"):
             in_de, in_en = True, False
         elif not in_de and not in_en and split_compound(token):
@@ -197,7 +203,7 @@ def _translate_de(tokens: list[str]) -> tuple[list[str], list[str]]:
         if _is_entity(token):
             terms.append(token)
             continue
-        if key in STOPWORDS_DE or key in STOPWORDS_EN:
+        if key in _STOPWORDS_FOLDED:
             continue
         parts = split_compound(token)
         if not parts:
@@ -223,14 +229,14 @@ def _translate_en(tokens: list[str]) -> tuple[list[str], list[str]]:
             continue
         for width in range(min(_EN_PHRASE_MAX, len(tokens) - i), 0, -1):
             phrase = " ".join(fold(t) for t in tokens[i : i + width])
-            if phrase in EN_TO_DE and (width > 1 or phrase not in STOPWORDS_EN):
+            if phrase in EN_TO_DE and (width > 1 or phrase not in _STOPWORDS_EN_FOLDED):
                 out = EN_TO_DE[phrase]
                 terms.extend(out)
                 translated.append(f"{' '.join(tokens[i : i + width])}->{' '.join(out)}")
                 i += width
                 break
         else:
-            if fold(token) not in STOPWORDS_EN and fold(token) not in STOPWORDS_DE:
+            if fold(token) not in _STOPWORDS_FOLDED:
                 terms.append(token)
             i += 1
     return terms, translated
@@ -324,7 +330,7 @@ def _llm_variant(query: str, fallback: QueryVariant | None) -> QueryVariant | No
     language, _ = detect_query_language(query)
     source = fallback.source if fallback else (language or "unknown")
     target = fallback.target if fallback else ("en" if source == "de" else "de")
-    terms = [t for t in _tokens(text) if fold(t) not in STOPWORDS_EN | STOPWORDS_DE]
+    terms = [t for t in _tokens(text) if fold(t) not in _STOPWORDS_FOLDED]
     prefix = fallback.prefix_terms if fallback else []
     return QueryVariant(
         text=" ".join(terms),
@@ -351,8 +357,29 @@ def _row_key(row: dict) -> tuple:
     return (row.get("path"), row.get("line"), row.get("heading"), row.get("text"))
 
 
-def merge_translated(original: list[dict], translated: list[dict], limit: int, w: float = 1.0):
-    """RRF-merge a lane with its translated pass; the original copy of a row wins."""
+def best_rank_variant(variant: QueryVariant) -> bool:
+    """Short queries anchored by a proper noun repeat that anchor in the variant.
+
+    Agreement between the two lanes is then not an independent vote, so the
+    merge keeps the better rank instead of summing both (O-04: "Katja passport").
+    Longer or unanchored queries keep the normal RRF agreement bonus.
+    """
+    return bool(variant.terms) and len(variant.terms) <= 3 and variant.terms[0][:1].isupper()
+
+
+def merge_translated(
+    original: list[dict],
+    translated: list[dict],
+    limit: int,
+    w: float = 1.0,
+    *,
+    best_rank: bool = False,
+):
+    """Fuse a lane with its translated pass; the original copy of a row wins.
+
+    A row in both lists normally adds both RRF terms. With ``best_rank`` it
+    keeps the better rank instead (see :func:`best_rank_variant`).
+    """
     scores: dict[tuple, float] = {}
     rows: dict[tuple, dict] = {}
     order: list[tuple] = []
@@ -371,10 +398,18 @@ def merge_translated(original: list[dict], translated: list[dict], limit: int, w
             existing = dict(rows[key])
             existing["engine_ranks"] = {**existing.get("engine_ranks", {}), "translated": rank}
             existing["translated_rank"] = rank
-            # Legacy fusion sorts by score, so agreement must raise it too.
-            existing["score"] = existing.get("score", 0) + w / (RRF_K + rank)
+            # Legacy fusion sorts by score, so a better translated rank must raise it too.
+            if best_rank:
+                combined = max(existing.get("score", 0), w / (RRF_K + rank))
+            else:
+                combined = existing.get("score", 0) + w / (RRF_K + rank)
+            existing["score"] = combined
             rows[key] = existing
-            scores[key] += w / (RRF_K + rank)
+            scores[key] = (
+                max(scores[key], w / (RRF_K + rank))
+                if best_rank
+                else scores[key] + w / (RRF_K + rank)
+            )
             continue
         rows[key] = {
             **row,

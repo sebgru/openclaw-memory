@@ -491,7 +491,13 @@ def _with_translated_pass(rows, variant, limit, selected_store):
     except Exception as exc:
         logger.warning("translated query pass failed (%s)", type(exc).__name__)
         return rows
-    return crosslingual.merge_translated(rows, translated, limit, crosslingual.weight())
+    return crosslingual.merge_translated(
+        rows,
+        translated,
+        limit,
+        crosslingual.weight(),
+        best_rank=crosslingual.best_rank_variant(variant),
+    )
 
 
 def _with_personal_boost(rows, query, variant, selected_store, settings):

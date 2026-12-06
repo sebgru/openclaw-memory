@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 from memory_store import crosslingual, server
 from memory_store.crosslingual import (
     apply_personal_boost,
+    best_rank_variant,
     detect_query_language,
     lexicon_variant,
     merge_translated,
@@ -89,6 +90,13 @@ class VariantTests(unittest.TestCase):
         for term in ("correction", "DeepSeek", "model", "ID", "Fallbacks"):
             self.assertIn(term, n21.terms)
 
+    def test_umlaut_stopwords_are_dropped_after_folding(self):
+        variant = lexicon_variant("Welche Architektur-Option haben wir für das Gedächtnis gewählt?")
+        self.assertEqual(variant.target, "en")
+        self.assertIn("memory", variant.terms)
+        self.assertNotIn("für", variant.terms)
+        self.assertNotIn("über", lexicon_variant("Notiz über den Leasingvertrag").terms)
+
     def test_no_variant_without_translation(self):
         self.assertIsNone(lexicon_variant("nimble rerank timeout"))
         self.assertIsNone(lexicon_variant(""))
@@ -142,6 +150,40 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(merged[3]["engine_ranks"], {"translated": 2})
         self.assertNotIn("translated_rank", merged[0])
         self.assertNotIn("engine_ranks", original[2])
+
+    def test_best_rank_keeps_original_top_hit(self):
+        # Without best_rank this is the O-04 regression: summing both RRF terms
+        # let a rank-3 passport row outrank the original rank-2 USER.md row.
+        original = [row(f"o{i}.md") for i in range(1, 12)]
+        original[1] = row("USER.md")
+        original[2] = row("passport.md")
+        translated = [row(f"t{i}.md") for i in range(1, 21)]
+        translated[9] = row("passport.md")
+        translated[19] = row("USER.md")
+        summed = [r["path"] for r in merge_translated(original, translated, 50)]
+        self.assertGreater(summed.index("USER.md"), summed.index("passport.md"))
+        ranked = [r["path"] for r in merge_translated(original, translated, 50, best_rank=True)]
+        self.assertLess(ranked.index("USER.md"), ranked.index("passport.md"))
+
+    def test_best_rank_uses_ranks_not_raw_lane_scores(self):
+        original = [row("first.md", 1), row("second.md", 100)]
+        translated = [row("second.md", 100)]
+        merged = merge_translated(original, translated, 10, w=0.5, best_rank=True)
+        self.assertEqual([r["path"] for r in merged], ["first.md", "second.md"])
+
+    def test_best_rank_only_for_short_anchored_queries(self):
+        self.assertTrue(best_rank_variant(lexicon_variant("Katja passport")))
+        self.assertFalse(best_rank_variant(lexicon_variant("vaccination record")))
+        self.assertFalse(best_rank_variant(lexicon_variant("where do we live address")))
+        self.assertFalse(best_rank_variant(lexicon_variant("Geburtstag Sebastian")))
+        self.assertFalse(best_rank_variant(lexicon_variant("Mascha Kita Anna Schule")))
+        self.assertFalse(
+            best_rank_variant(
+                lexicon_variant(
+                    "Was wurde bei der Reparatur des Dokumentenindex im September gefunden?"
+                )
+            )
+        )
 
     def test_weight_and_limit(self):
         original = [row("a.md")]
@@ -260,7 +302,8 @@ class ServerIntegrationTests(unittest.TestCase):
     def test_personal_query_injects_and_boosts_user_md(self):
         for index in range(6):
             path = f"notes/hosted-{index}.md"
-            text = "hosted dashboard preference " * (6 - index)
+            # German words too, so the translated pass alone does not lift USER.md.
+            text = "hosted dashboard preference gehostete Dashboards " * (6 - index)
             self.store.upsert_file(path, "digest", [(path, "H", text, 1)])
         results = self.search("hosted dashboard preference")
         self.assertEqual(results[2]["path"], "USER.md")
