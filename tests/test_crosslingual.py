@@ -233,10 +233,10 @@ class MergeTests(unittest.TestCase):
         self.assertEqual([r["path"] for r in merged], ["first.md", "second.md"])
 
     def test_best_rank_only_for_short_anchored_queries(self):
-        self.assertTrue(best_rank_variant(lexicon_variant("Katja passport")))
+        self.assertTrue(best_rank_variant(lexicon_variant("Anna passport")))
         self.assertFalse(best_rank_variant(lexicon_variant("vaccination record")))
         self.assertFalse(best_rank_variant(lexicon_variant("where do we live address")))
-        self.assertFalse(best_rank_variant(lexicon_variant("Geburtstag Sebastian")))
+        self.assertFalse(best_rank_variant(lexicon_variant("Geburtstag Max")))
         self.assertFalse(best_rank_variant(lexicon_variant("Mascha Kita Anna Schule")))
         self.assertFalse(
             best_rank_variant(
@@ -325,9 +325,9 @@ class ServerIntegrationTests(unittest.TestCase):
         self.store = SQLiteStore()
         self.addCleanup(self.store.close)
         files = {
-            "documents/Auto/Leasingvertrag.md": "Leasingvertrag BMW Laufzeit 36 Monate",
+            "documents/Auto/Leasingvertrag.md": "Leasingvertrag ACME Laufzeit 36 Monate",
             "notes/cars.md": "Notizen zu Reifen und Werkstatt",
-            "USER.md": "Sebastian bevorzugt gehostete Dashboards auf Cloudflare",
+            "USER.md": "Der Nutzer bevorzugt gehostete Dashboards auf Cloudflare",
             "notes/dashboard.md": "dashboard dashboard dashboard widget layout",
         }
         for path, text in files.items():
