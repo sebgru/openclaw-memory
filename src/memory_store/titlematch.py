@@ -79,7 +79,7 @@ def compound_enabled() -> bool:
 
 
 def _tokens(query: str) -> list[str]:
-    out = []
+    out: list[str] = []
     for raw in _TOKEN.findall(query):
         raw = raw.strip(".'’-")
         if raw[-2:].casefold() in {"'s", "’s"}:
