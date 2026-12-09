@@ -139,6 +139,67 @@ class VariantTests(unittest.TestCase):
         self.assertLess(per_query_ms, 10)
 
 
+class DirectionalLaneTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.dict(os.environ, CLEAN_ENV, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_no_variant_means_no_lanes(self):
+        self.assertEqual(crosslingual.lanes_for(None), set())
+
+    def test_directional_is_default_and_follows_target_language(self):
+        german_query = lexicon_variant("Wann läuft der Leasingvertrag aus?")
+        english_query = lexicon_variant("which car do we lease at the moment")
+        self.assertEqual(german_query.target, "en")
+        self.assertEqual(english_query.target, "de")
+        # German query translated to English -> only the (English) notes lane.
+        self.assertEqual(crosslingual.lanes_for(german_query), {"main"})
+        # English query translated to German -> only the (German) documents lane.
+        self.assertEqual(crosslingual.lanes_for(english_query), {"documents"})
+
+    def test_directional_off_restores_static_lanes(self):
+        variant = lexicon_variant("Wann läuft der Leasingvertrag aus?")
+        with patch.dict(os.environ, {"CROSSLINGUAL_DIRECTIONAL": "0"}):
+            self.assertEqual(crosslingual.lanes_for(variant), {"main", "documents"})
+        with patch.dict(
+            os.environ, {"CROSSLINGUAL_DIRECTIONAL": "off", "CROSSLINGUAL_LANES": "documents"}
+        ):
+            self.assertEqual(crosslingual.lanes_for(variant), {"documents"})
+
+    def test_explicit_lanes_win_over_directional(self):
+        variant = lexicon_variant("Wann läuft der Leasingvertrag aus?")
+        with patch.dict(os.environ, {"CROSSLINGUAL_LANES": "documents, archive"}):
+            self.assertEqual(crosslingual.lanes_for(variant), {"documents", "archive"})
+
+    def test_translated_pass_only_runs_in_the_directional_lane(self):
+        store = SQLiteStore()
+        self.addCleanup(store.close)
+        store.upsert_file("notes/a.md", "d", [("notes/a.md", "H", "contract runtime", 1)])
+        calls = []
+
+        def fake_pass(rows, variant, limit, selected_store):
+            calls.append(variant.target)
+            return rows
+
+        with (
+            patch.dict(os.environ, {**CLEAN_ENV, "UNIFIED_FUSION_MODE": "rrf"}, clear=True),
+            patch.object(server, "store", store),
+            patch.object(server, "vector_store", None),
+            patch.object(server, "archive_store", None),
+            patch.object(server, "documents_store", store),
+            patch.object(server, "documents_vector_store", None),
+            patch.object(server, "nimble_rerank", lambda query, rows: rows),
+            patch.object(server, "_with_translated_pass", fake_pass),
+        ):
+            server.unified_search_with_coverage("Wann läuft der Leasingvertrag aus", 5, "all")
+            # German query -> English variant -> notes lane only (one call, not two).
+            self.assertEqual(calls, ["en"])
+            calls.clear()
+            server.unified_search_with_coverage("which car do we lease at the moment", 5, "all")
+            self.assertEqual(calls, ["de"])
+
+
 class MergeTests(unittest.TestCase):
     def test_translated_hits_fuse_and_agreement_ranks_first(self):
         original = [row("a.md", 3), row("b.md", 2), row("c.md", 1)]
@@ -222,8 +283,14 @@ class PersonalTests(unittest.TestCase):
     def test_settings(self):
         with patch.dict(os.environ, CLEAN_ENV, clear=True):
             self.assertEqual(
-                crosslingual.personal_settings(), {"paths": ["USER.md", "MEMORY.md"], "rank": 3}
+                crosslingual.personal_settings(),
+                {
+                    "paths": ["USER.md", "MEMORY.md", "memory/knowledge/work-preferences.md"],
+                    "rank": 3,
+                },
             )
+        with patch.dict(os.environ, {**CLEAN_ENV, "PERSONAL_FACT_PATHS": "USER.md"}, clear=True):
+            self.assertEqual(crosslingual.personal_settings()["paths"], ["USER.md"])
         with patch.dict(os.environ, {**CLEAN_ENV, "PERSONAL_FACT_BOOST": "off"}, clear=True):
             self.assertIsNone(crosslingual.personal_settings())
         with patch.dict(os.environ, {**CLEAN_ENV, "PERSONAL_FACT_RANK": "0"}, clear=True):
@@ -283,7 +350,9 @@ class ServerIntegrationTests(unittest.TestCase):
         return results
 
     def test_english_query_finds_german_compound_through_translated_pass(self):
-        paths = [r["path"] for r in self.search("which car do we lease at the moment")]
+        # Scope "main" only has the notes lane; pin the translated pass to it.
+        with patch.dict(os.environ, {"CROSSLINGUAL_LANES": "main"}):
+            paths = [r["path"] for r in self.search("which car do we lease at the moment")]
         self.assertIn("documents/Auto/Leasingvertrag.md", paths)
         self.assertEqual(server._search_state.query_rewrite["target_language"], "de")
         with patch.dict(os.environ, {"CROSSLINGUAL_QUERY": "0"}):

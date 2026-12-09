@@ -305,6 +305,29 @@ def lanes() -> set[str]:
     return {lane.strip().lower() for lane in raw.split(",") if lane.strip()}
 
 
+def lanes_for(variant: QueryVariant | None) -> set[str]:
+    """Lanes that get the translated pass for ``variant``.
+
+    An explicit ``CROSSLINGUAL_LANES`` always wins. Otherwise, with
+    ``CROSSLINGUAL_DIRECTIONAL`` on (the default), the translated variant goes only to
+    the lane whose content is in the target language: a German query translated to
+    English searches the (mostly English) notes lane, an English query translated to
+    German searches the (mostly German) documents lane. With the flag off, the static
+    ``CROSSLINGUAL_LANES`` default (main,documents) applies.
+    """
+    if variant is None:
+        return set()
+    if os.getenv("CROSSLINGUAL_LANES", "").strip():
+        return lanes()
+    if directional():
+        return {"main"} if variant.target == "en" else {"documents"}
+    return lanes()
+
+
+def directional() -> bool:
+    return _flag("CROSSLINGUAL_DIRECTIONAL", True)
+
+
 def weight() -> float:
     try:
         value = float(os.getenv("CROSSLINGUAL_WEIGHT", "1.0"))
@@ -480,12 +503,15 @@ def personal_query(query: str) -> tuple[bool, str | None]:
     return False, None
 
 
+DEFAULT_PERSONAL_FACT_PATHS = "USER.md,MEMORY.md,memory/knowledge/work-preferences.md"
+
+
 def personal_settings() -> dict | None:
     if not _flag("PERSONAL_FACT_BOOST", True):
         return None
     paths = [
         p.strip()
-        for p in os.getenv("PERSONAL_FACT_PATHS", "USER.md,MEMORY.md").split(",")
+        for p in os.getenv("PERSONAL_FACT_PATHS", DEFAULT_PERSONAL_FACT_PATHS).split(",")
         if p.strip()
     ]
     try:
