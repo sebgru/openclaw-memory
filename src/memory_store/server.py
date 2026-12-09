@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
+from . import titlematch
 from .doc_metadata import DEFAULT_FRONTMATTER_DATE_KEYS
 from .document_indexer import DocumentIndexer, IndexBusyError
 from .embeddings import EmbeddingClient
@@ -851,6 +852,8 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
     else:
         results = sorted(merged.values(), key=lambda item: item["score"], reverse=True)
         results = nimble_rerank(query, results)
+    if mode == "rrf" and titlematch.promote_enabled():
+        results = titlematch.promote(results, titlematch.concepts(query))
     # Legacy/main evaluates only delivered rows; RRF keeps query-level evidence.
     _search_state.low_confidence = is_low_confidence(results) if mode == "rrf" else None
     selected = apply_search_profile(results, limit, profile)
