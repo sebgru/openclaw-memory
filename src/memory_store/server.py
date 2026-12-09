@@ -777,8 +777,8 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
     variant = None
     try:
         variant = crosslingual.query_variant(query)
-    except Exception as exc:
-        logger.warning("cross-lingual query variant failed (%s)", type(exc).__name__)
+    except Exception as variant_exc:
+        logger.warning("cross-lingual query variant failed (%s)", type(variant_exc).__name__)
     translated_lanes = crosslingual.lanes_for(variant)
     is_personal, personal_reason = crosslingual.personal_query(query)
     personal = crosslingual.personal_settings() if is_personal else None
