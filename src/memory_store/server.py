@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -265,28 +266,61 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
     selected_vector_store = (
         vector_store if selected_vector_store is _DEFAULT_VECTOR else selected_vector_store
     )
-    lexical = selected_store.search(query, limit * 3)
-    fuzzy = (
-        selected_store.search_fuzzy(query, min(limit * 3, FUZZY_MAX_CANDIDATES))
-        if hasattr(selected_store, "search_fuzzy")
-        else []
-    )
+
+    def semantic_lane():
+        try:
+            return (
+                selected_vector_store.search(embedder.embed(query), limit * 3)
+                if selected_vector_store
+                else []
+            ), False
+        except Exception as exc:
+            logger.warning(
+                "semantic search unavailable, falling back to FTS (%s)", type(exc).__name__
+            )
+            return [], True
+
+    def lexical_lane():
+        return selected_store.search(query, limit * 3)
+
+    def fuzzy_lane():
+        return (
+            selected_store.search_fuzzy(query, min(limit * 3, FUZZY_MAX_CANDIDATES))
+            if hasattr(selected_store, "search_fuzzy")
+            else []
+        )
+
+    def exact_lane():
+        return (
+            selected_store.search_exact(query, min(limit * 2, 100))
+            if hasattr(selected_store, "search_exact")
+            else []
+        )
+
+    # SQLite in-memory/URI databases can share a thread-affine connection.
+    shared_connection = getattr(selected_store, "path", None) == ":memory:" or str(
+        getattr(selected_store, "path", "")
+    ).startswith("file:")
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        semantic_future = executor.submit(semantic_lane)
+        if shared_connection:
+            lexical, fuzzy, exact_candidates = lexical_lane(), fuzzy_lane(), exact_lane()
+        else:
+            lexical_future = executor.submit(lexical_lane)
+            fuzzy_future = executor.submit(fuzzy_lane)
+            exact_future = executor.submit(exact_lane)
+            lexical, fuzzy, exact_candidates = (
+                lexical_future.result(),
+                fuzzy_future.result(),
+                exact_future.result(),
+            )
+        semantic, fallback = semantic_future.result()
+    _search_state.lexical_fallback = fallback
     if hasattr(selected_store, "search_exact"):
-        exact_candidates = selected_store.search_exact(query, min(limit * 2, 100))
         by_id = {row["id"]: row for row in lexical}
         for row in exact_candidates:
             by_id.setdefault(row["id"], row)
         lexical = list(by_id.values())
-    try:
-        semantic = (
-            selected_vector_store.search(embedder.embed(query), limit * 3)
-            if selected_vector_store
-            else []
-        )
-    except Exception as exc:
-        logger.warning("semantic search unavailable, falling back to FTS (%s)", type(exc).__name__)
-        _search_state.lexical_fallback = True
-        semantic = []
     if selected_store is mail_store:
         semantic = _current_mail_vectors(selected_store, semantic)
     merged: dict = {}
@@ -774,28 +808,50 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
             warnings.append("documents: not configured")
             coverage["documents"] = "unavailable"
 
-    for name, selected_store, selected_vector_store, is_archive, is_document in backends:
+    def search_backend(backend):
+        name, selected_store, selected_vector_store, _, _ = backend
+        previous_mode = getattr(_search_state, "rank_fusion", None)
         _search_state.lexical_fallback = False
+        _search_state.rank_fusion = mode == "rrf"
         try:
-            previous_mode = getattr(_search_state, "rank_fusion", None)
-            _search_state.rank_fusion = mode == "rrf"
-            try:
-                rows = hybrid_search(query, limit * 3, selected_store, selected_vector_store)
-                if name in translated_lanes:
-                    rows = _with_translated_pass(rows, variant, limit * 3, selected_store)
-                if personal and name == "main":
-                    rows = _with_personal_boost(rows, query, variant, selected_store, personal)
-            finally:
-                _search_state.rank_fusion = previous_mode
+            rows = hybrid_search(query, limit * 3, selected_store, selected_vector_store)
+            if name in translated_lanes:
+                rows = _with_translated_pass(rows, variant, limit * 3, selected_store)
+            if personal and name == "main":
+                rows = _with_personal_boost(rows, query, variant, selected_store, personal)
+            return rows, getattr(_search_state, "lexical_fallback", False), None
         except Exception as exc:
+            return [], False, exc
+        finally:
+            _search_state.rank_fusion = previous_mode
+
+    # Shared SQLite connections must remain on the caller's thread. Futures are
+    # otherwise collected in scope order, preserving tie and warning order.
+    shared_connection = any(
+        getattr(backend[1], "path", None) == ":memory:"
+        or str(getattr(backend[1], "path", "")).startswith("file:")
+        for backend in backends
+    )
+    if shared_connection:
+        outcomes = [search_backend(backend) for backend in backends]
+    else:
+        with ThreadPoolExecutor(max_workers=max(1, len(backends))) as executor:
+            futures = [executor.submit(search_backend, backend) for backend in backends]
+            outcomes = [future.result() for future in futures]
+
+    for (name, _selected_store, _selected_vector_store, is_archive, is_document), (
+        rows,
+        fallback,
+        exc,
+    ) in zip(backends, outcomes, strict=True):
+        if exc is not None:
             logger.warning("unified %s search unavailable (%s)", name, type(exc).__name__)
             warnings.append(f"{name}: search backend unavailable")
             coverage[name] = "unavailable"
             continue
         coverage[name] = "searched"
-        if getattr(_search_state, "lexical_fallback", False):
+        if fallback:
             degraded[name] = "lexical_fallback"
-            # Searched successfully, but without semantic matching; say so.
             warnings.append(f"{name}: semantic search unavailable, lexical (FTS) fallback used")
         lane = []
         for row in rows:

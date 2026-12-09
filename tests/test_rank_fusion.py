@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import unittest
+from concurrent.futures import Future
 from datetime import date
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
@@ -196,6 +197,79 @@ class RankFusionTests(unittest.TestCase):
         self.assertEqual(results[0]["path"], "lexical.md")
         self.assertEqual(results[1]["semantic_similarity"], 0.99)
         self.assertFalse(getattr(server._search_state, "rank_fusion", False))
+
+    def test_parallel_retrieval_matches_sequential_order(self):
+        class SequentialExecutor:
+            def __init__(self, max_workers):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def submit(self, fn, *args):
+                future = Future()
+                try:
+                    future.set_result(fn(*args))
+                except Exception as exc:
+                    future.set_exception(exc)
+                return future
+
+        def selected(name):
+            mock = Mock(spec=["search", "search_exact", "search_fuzzy"])
+            mock.search.return_value = [hit(name + "-lex"), hit("shared")]
+            mock.search_exact.return_value = [hit(name + "-exact")]
+            mock.search_fuzzy.return_value = [hit(name + "-fuzzy")]
+            return mock
+
+        main, archive, documents = (selected(name) for name in ("main", "archive", "doc"))
+        with (
+            patch.dict(os.environ, {"UNIFIED_FUSION_MODE": "rrf"}),
+            patch.object(server, "store", main),
+            patch.object(server, "archive_store", archive),
+            patch.object(server, "documents_store", documents),
+            patch.object(server, "vector_store", None),
+            patch.object(server, "archive_vector_store", None),
+            patch.object(server, "documents_vector_store", None),
+            patch.object(server, "nimble_rerank", side_effect=lambda q, rows: rows),
+        ):
+            with patch.object(server, "ThreadPoolExecutor", SequentialExecutor):
+                expected = server.unified_search_with_coverage("query", 20, debug=True)
+            for _ in range(5):
+                self.assertEqual(
+                    expected, server.unified_search_with_coverage("query", 20, debug=True)
+                )
+
+    def test_in_memory_backends_are_retrieved_sequentially(self):
+        """Thread-affine sqlite connections must stay on the caller's thread."""
+        from memory_store.sqlite_store import SQLiteStore
+
+        main = SQLiteStore(":memory:", 8)
+        main.upsert_file("note.md", "d", [("c1", "H", "alpha beta", 1)])
+        archive = SQLiteStore(":memory:", 8)
+        archive.upsert_file("old.md", "d2", [("c2", "H", "alpha gamma", 1)])
+        try:
+            with (
+                patch.dict(os.environ, {"UNIFIED_FUSION_MODE": "rrf"}),
+                patch.object(server, "store", main),
+                patch.object(server, "archive_store", archive),
+                patch.object(server, "documents_store", None),
+                patch.object(server, "vector_store", None),
+                patch.object(server, "archive_vector_store", None),
+                patch.object(server, "documents_vector_store", None),
+                patch.object(server, "nimble_rerank", side_effect=lambda q, rows: rows),
+            ):
+                results, _warnings, coverage, _degraded = server.unified_search_with_coverage(
+                    "alpha", 5
+                )
+            self.assertEqual({row["path"] for row in results}, {"note.md", "old.md"})
+            self.assertEqual(coverage["main"], "searched")
+            self.assertEqual(coverage["archive"], "searched")
+        finally:
+            main.close()
+            archive.close()
 
     def test_within_scope_rrf_rewards_joint_evidence_not_raw_similarity(self):
         selected = Mock(spec=["search"])
