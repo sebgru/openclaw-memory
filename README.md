@@ -360,8 +360,8 @@ To publish a release, bump `version` in `pyproject.toml` on a `chore/release-vX.
 branch, merge that PR to `main`, then tag the merge commit and push the tag:
 
 ```sh
-git tag -a v1.31.1 -m "Release v1.31.1"
-git push origin v1.31.1
+git tag -a v1.31.2 -m "Release v1.31.2"
+git push origin v1.31.2
 ```
 
 ## Development
