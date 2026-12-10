@@ -96,9 +96,9 @@ class PromotionTests(unittest.TestCase):
         with self.assertRaises(PromotionError):
             promote(self.root, "memory/review-candidates/fact.md", "memory/knowledge/fact.md", "")
         result = promote(
-            self.root, "memory/review-candidates/fact.md", "memory/knowledge/fact.md", "Sebastian"
+            self.root, "memory/review-candidates/fact.md", "memory/knowledge/fact.md", "Max"
         )
-        self.assertEqual(result["approved_by"], "Sebastian")
+        self.assertEqual(result["approved_by"], "Max")
         self.assertIn("promoted from", (self.root / "memory/knowledge/fact.md").read_text())
         self.assertTrue(self.candidate.exists())
 

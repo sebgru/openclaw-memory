@@ -384,7 +384,7 @@ def best_rank_variant(variant: QueryVariant) -> bool:
     """Short queries anchored by a proper noun repeat that anchor in the variant.
 
     Agreement between the two lanes is then not an independent vote, so the
-    merge keeps the better rank instead of summing both (O-04: "Anna passport").
+    merge keeps the better rank instead of summing both (O-04: "Lena passport").
     Longer or unanchored queries keep the normal RRF agreement bonus.
     """
     return bool(variant.terms) and len(variant.terms) <= 3 and variant.terms[0][:1].isupper()

@@ -233,11 +233,11 @@ class MergeTests(unittest.TestCase):
         self.assertEqual([r["path"] for r in merged], ["first.md", "second.md"])
 
     def test_best_rank_only_for_short_anchored_queries(self):
-        self.assertTrue(best_rank_variant(lexicon_variant("Anna passport")))
+        self.assertTrue(best_rank_variant(lexicon_variant("Lena passport")))
         self.assertFalse(best_rank_variant(lexicon_variant("vaccination record")))
         self.assertFalse(best_rank_variant(lexicon_variant("where do we live address")))
         self.assertFalse(best_rank_variant(lexicon_variant("Geburtstag Max")))
-        self.assertFalse(best_rank_variant(lexicon_variant("Mascha Kita Anna Schule")))
+        self.assertFalse(best_rank_variant(lexicon_variant("Paula Kita Lena Schule")))
         self.assertFalse(
             best_rank_variant(
                 lexicon_variant(
@@ -263,7 +263,7 @@ class PersonalTests(unittest.TestCase):
             "Dashboard Präferenz gehostet",
             "Wie alt ist meine Tochter?",
             "my wife's birthday",
-            "Lieblingsessen von Anna",
+            "Lieblingsessen von Lena",
             "what is my blood type",
             "where do we live",
         ):

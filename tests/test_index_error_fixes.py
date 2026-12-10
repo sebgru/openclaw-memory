@@ -1,9 +1,9 @@
 """Regression tests for document index error fixes.
 
 Covers three production failures:
-1. Canon_MF229dw.md — HTTP 400 with ~2342 chunks (oversized Qdrant upsert)
-2. DKB 2013-08-28.md — HTTP 400 with 5 chunks (invalid/transient embedding)
-3. Anna U8 2022-10-22 — SQLite "cannot commit - no transaction is active"
+1. Acme_PX420qz.md — HTTP 400 with ~2342 chunks (oversized Qdrant upsert)
+2. ABC 2015-04-17.md — HTTP 400 with 5 chunks (invalid/transient embedding)
+3. Lena U8 2023-03-14 — SQLite "cannot commit - no transaction is active"
 """
 
 import json
@@ -44,7 +44,7 @@ class QdrantBatchingTests(unittest.TestCase):
     """Verify that large upserts are split into batches."""
 
     def test_upsert_precomputed_batches_large_point_sets(self):
-        """Regression: Canon_MF229dw.md had ~2342 chunks sent in one request."""
+        """Regression: Acme_PX420qz.md had ~2342 chunks sent in one request."""
         store = QdrantStore("http://qdrant:6333", dimensions=4, batch_size=10)
         put_calls = []
 
@@ -109,7 +109,7 @@ class QdrantBatchingTests(unittest.TestCase):
         mock.assert_not_called()
 
     def test_canon_scale_simulation(self):
-        """Simulate Canon_MF229dw.md with 2342 chunks at batch_size=256."""
+        """Simulate Acme_PX420qz.md with 2342 chunks at batch_size=256."""
         store = QdrantStore("http://qdrant:6333", dimensions=128)
         put_calls = []
 
@@ -120,7 +120,7 @@ class QdrantBatchingTests(unittest.TestCase):
             return FakeQdrantResponse()
 
         records = [
-            (f"chunk-{i}", "Canon_MF229dw.md", "h", f"t{i}", i, [0.01] * 128) for i in range(2342)
+            (f"chunk-{i}", "Acme_PX420qz.md", "h", f"t{i}", i, [0.01] * 128) for i in range(2342)
         ]
         with patch("memory_store.qdrant.urlopen", fake):
             store.upsert_precomputed(records)
@@ -157,7 +157,7 @@ class ValidateVectorTests(unittest.TestCase):
 
 
 class EmbeddingRetryTests(unittest.TestCase):
-    """Regression: DKB 2013-08-28.md failed with HTTP 400 from bad embeddings."""
+    """Regression: ABC 2015-04-17.md failed with HTTP 400 from bad embeddings."""
 
     def test_transient_failure_retries_then_succeeds(self):
         """Simulate embedding service returning errors then recovering."""
@@ -262,7 +262,7 @@ class EmbeddingRetryTests(unittest.TestCase):
 
 
 class SQLiteTransactionTests(unittest.TestCase):
-    """Regression: Anna U8 2022-10-22 — 'cannot commit - no transaction is active'."""
+    """Regression: Lena U8 2023-03-14 — 'cannot commit - no transaction is active'."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -366,7 +366,7 @@ class SQLiteTransactionTests(unittest.TestCase):
         self.assertFalse(self.store.db.in_transaction)
 
     def test_upsert_survives_concurrent_writer_committing_shared_connection(self):
-        """Regression: Anna U8 2022-10-22 — 'cannot commit - no transaction is active'.
+        """Regression: Lena U8 2023-03-14 — 'cannot commit - no transaction is active'.
 
         A second writer on the shared documents connection (for example
         ``DocumentIndexer._init_state`` from a concurrent ``/documents/status``
@@ -376,7 +376,7 @@ class SQLiteTransactionTests(unittest.TestCase):
         All writes must now be serialised on the store write lock, so the
         upsert succeeds and its rows are committed.
         """
-        path = "shared/Kinder/Anna/Medizinisches/2022-10-22 Früherkennungsuntersuchung U8.md"
+        path = "docs/Kinder/Lena/Gesundheit/2023-03-14 Früherkennungsuntersuchung U8.md"
 
         def records():
             yield ("c0", "heading", "body 0", 1, [0.1, 0.2, 0.3, 0.4])
@@ -466,7 +466,7 @@ class IndexerIntegrationTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_large_file_uses_batched_embedding_and_upsert(self):
-        """Simulate a file that produces many chunks (like Canon_MF229dw.md)."""
+        """Simulate a file that produces many chunks (like Acme_PX420qz.md)."""
         # Generate a large markdown file
         sections = []
         for i in range(200):
@@ -525,7 +525,7 @@ class IndexerIntegrationTests(unittest.TestCase):
         same shared connection a running scan is using.
         """
         for i in range(10):
-            (self.root / f"anna{i}.md").write_text(f"# Anna {i}\nU8 content {i}")
+            (self.root / f"lena{i}.md").write_text(f"# Lena {i}\nU8 content {i}")
 
         indexer = DocumentIndexer(self.root, self.store, self.vectors, lambda text: [0.1] * 4)
         errors = []
