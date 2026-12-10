@@ -2,6 +2,7 @@
 
 import os
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -24,7 +25,9 @@ from memory_store.sqlite_store import SQLiteStore
 CLEAN_ENV = {
     key: value
     for key, value in os.environ.items()
-    if not key.startswith(("CROSSLINGUAL_", "PERSONAL_FACT_", "NIMBLE_", "UNIFIED_FUSION"))
+    if not key.startswith(
+        ("CROSSLINGUAL_", "PERSONAL_DETECT_", "PERSONAL_FACT_", "NIMBLE_", "UNIFIED_FUSION")
+    )
 }
 
 
@@ -511,6 +514,96 @@ class LexiconInternalsTests(unittest.TestCase):
 
     def test_family_and_attribute_without_possessive_is_personal(self):
         self.assertEqual(personal_query("daughter school"), (True, "family:daughter school"))
+
+
+class PersonalDetectV2Tests(unittest.TestCase):
+    NAMES = {"PERSONAL_FACT_NAMES": "Lena, Max ,Paula"}
+
+    def env(self, **extra):
+        return patch.dict(os.environ, {**CLEAN_ENV, **extra}, clear=True)
+
+    def test_flag_off_keeps_existing_behaviour(self):
+        # Names are configured but the flag is off: nothing new is detected.
+        queries = (
+            "Lena's current address",
+            "Where is Paula's passport",
+            "Max's birthplace",
+            "what is the place of birth of the office",
+            "passport of Lena",
+        )
+        with self.env(**self.NAMES):
+            for query in queries:
+                self.assertEqual(personal_query(query), (False, None), query)
+            self.assertEqual(personal_query("my wife's birthday"), (True, "attribute:birthday"))
+            self.assertEqual(personal_query("daughter school"), (True, "family:daughter school"))
+
+    def test_flag_off_explicit_false(self):
+        with self.env(PERSONAL_DETECT_V2="false", **self.NAMES):
+            self.assertFalse(personal_query("Lena's current address")[0])
+
+    def test_possessive_s_counts_like_my(self):
+        with self.env(PERSONAL_DETECT_V2="true"):
+            self.assertEqual(
+                personal_query("Lena's current address"), (True, "attribute:'s address")
+            )
+            self.assertEqual(
+                personal_query("Max\u2019s current address"), (True, "attribute:'s address")
+            )
+            # A possessive 's alone, without a personal attribute, is not enough.
+            self.assertFalse(personal_query("the gateway's restart procedure")[0])
+
+    def test_configured_names_act_as_family_words(self):
+        with self.env(PERSONAL_DETECT_V2="true", **self.NAMES):
+            self.assertEqual(personal_query("passport of Paula"), (True, "family:paula passport"))
+            self.assertEqual(personal_query("Lena's passport"), (True, "family:'s lena"))
+            self.assertEqual(personal_query("where does Max live"), (True, "family:max live"))
+        with self.env(PERSONAL_DETECT_V2="true"):
+            # Without configured names there is no name-based detection.
+            self.assertFalse(personal_query("where does Paula work")[0])
+            self.assertFalse(personal_query("passport of Paula")[0])
+
+    def test_names_do_not_match_without_an_attribute(self):
+        with self.env(PERSONAL_DETECT_V2="true", **self.NAMES):
+            self.assertFalse(personal_query("send a message to Lena")[0])
+            self.assertFalse(personal_query("Max release notes")[0])
+
+    def test_extra_attribute_words_and_phrase(self):
+        with self.env(PERSONAL_DETECT_V2="true"):
+            self.assertEqual(personal_query("my passport"), (True, "attribute:my passport"))
+            self.assertEqual(personal_query("mein Reisepass"), (True, "attribute:mein reisepass"))
+            self.assertEqual(personal_query("my birthplace"), (True, "attribute:my birthplace"))
+            self.assertEqual(personal_query("place of birth"), (True, "attribute:place of birth"))
+            self.assertFalse(personal_query("passport office opening hours")[0])
+        with self.env():
+            self.assertFalse(personal_query("my passport")[0])
+
+    def test_names_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "names.txt"
+            path.write_text("# family\nLena\nPaula, Max\n", encoding="utf-8")
+            with self.env(PERSONAL_DETECT_V2="true", PERSONAL_FACT_NAMES_FILE=str(path)):
+                self.assertEqual(crosslingual.personal_names(), frozenset({"lena", "paula", "max"}))
+                self.assertTrue(personal_query("where does Lena live")[0])
+            with self.env(
+                PERSONAL_DETECT_V2="true",
+                PERSONAL_FACT_NAMES_FILE=str(path),
+                PERSONAL_FACT_NAMES="Nora",
+            ):
+                self.assertEqual(
+                    crosslingual.personal_names(), frozenset({"nora", "lena", "paula", "max"})
+                )
+
+    def test_missing_names_file_is_ignored(self):
+        with self.env(
+            PERSONAL_DETECT_V2="true", PERSONAL_FACT_NAMES_FILE="/nonexistent/names.invalid"
+        ):
+            self.assertEqual(crosslingual.personal_names(), frozenset())
+            self.assertFalse(personal_query("where does Lena live")[0])
+
+    def test_names_fold_diacritics(self):
+        with self.env(PERSONAL_DETECT_V2="true", PERSONAL_FACT_NAMES="Jörg"):
+            self.assertTrue(personal_query("where does Jorg live")[0])
+            self.assertTrue(personal_query("wo wohnt Jörg")[0])
 
 
 class MergeDuplicatesTests(unittest.TestCase):
