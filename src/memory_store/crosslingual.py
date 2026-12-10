@@ -139,7 +139,7 @@ def _tokens(query: str) -> list[str]:
         raw = raw.strip(".'’-")
         if raw[-2:].casefold() in {"'s", "’s"}:
             raw = raw[:-2]  # "wife's" -> "wife"
-        if not raw:
+        if not raw:  # pragma: no cover - _TOKEN matches always start with a word character
             continue
         if "-" in raw:
             # "DeepSeek-Modell-ID": keep entity parts, translate the rest.

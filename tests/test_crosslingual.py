@@ -5,10 +5,10 @@ import sys
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
-from memory_store import crosslingual, server
+from memory_store import crosslingual, mail_dual, server
 from memory_store.crosslingual import (
     apply_personal_boost,
     best_rank_variant,
@@ -413,6 +413,153 @@ class ServerIntegrationTests(unittest.TestCase):
         self.assertTrue(payload["personal_fact"]["detected"])
         self.assertNotIn("query_rewrite", plain)
         self.assertNotIn("personal_fact", plain)
+
+    def test_variant_failure_is_logged_and_ignored(self):
+        with patch.object(crosslingual, "query_variant", side_effect=RuntimeError("boom")):
+            with self.assertLogs("memory_store", "WARNING"):
+                paths = [r["path"] for r in self.search("dashboard widget layout")]
+        self.assertNotIn("documents/Auto/Leasingvertrag.md", paths)
+        self.assertIsNone(server._search_state.query_rewrite)
+
+    def test_legacy_debug_keeps_personal_fact_boost_on_the_row(self):
+        for index in range(6):
+            path = f"notes/hosted-legacy-{index}.md"
+            text = "hosted dashboard preference gehostete Dashboards " * (8 - index)
+            self.store.upsert_file(path, "digest", [(path, "H", text, 1)])
+        with patch.dict(os.environ, {"UNIFIED_FUSION_MODE": "legacy"}):
+            results = self.search("hosted dashboard preference")
+        boosted = [r for r in results if "personal_fact_boost" in r]
+        self.assertTrue(boosted)
+        self.assertTrue(all("fusion_debug" not in r for r in boosted))
+
+    def test_debug_payload_omits_absent_request_state(self):
+        import json
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        from threading import Thread
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        stub = Mock(return_value=([], [], {"main": "searched"}, {}))
+        with (
+            patch.object(server, "TOKEN", "", create=True),
+            patch.object(server, "unified_search_with_coverage", stub),
+        ):
+            conn = HTTPConnection("127.0.0.1", httpd.server_port, timeout=10)
+            conn.request("GET", "/unified/search?q=widget&scope=main&debug=1")
+            payload = json.loads(conn.getresponse().read())
+        self.assertNotIn("query_rewrite", payload)
+        self.assertNotIn("personal_fact", payload)
+
+
+class LexiconInternalsTests(unittest.TestCase):
+    """Defensive paths of the lexicon parser and variant builder."""
+
+    def setUp(self):
+        patcher = patch.dict(os.environ, CLEAN_ENV, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_lexicon_parsing_skips_malformed_entries(self):
+        de2en, en2de = crosslingual._parse_entries(
+            "no separator\nleft |\n| right\n# commented out\nword | word"
+        )
+        self.assertEqual(de2en["word"], ["word"])
+        self.assertEqual(en2de["word"], ["word"])
+        self.assertNotIn("left", de2en)
+        self.assertNotIn("right", en2de)
+
+    def test_lexicon_size_counts_german_entries(self):
+        self.assertGreater(crosslingual.lexicon_size(), 100)
+
+    def test_possessive_and_entity_tokens(self):
+        self.assertEqual(crosslingual._tokens("my wife's birthday"), ["my", "wife", "birthday"])
+        terms, translated = crosslingual._translate_en(["DeepSeek", "notes"])
+        self.assertIn("DeepSeek", terms)
+        self.assertEqual(translated, ["notes->notiz notizen"])
+
+    def test_variants_are_skipped_when_nothing_changes(self):
+        # Language detected, but no lexicon word: no translated variant.
+        self.assertIsNone(lexicon_variant("the zebra"))
+        # The translation folds back onto the original words: no variant.
+        self.assertIsNone(lexicon_variant("das cousin"))
+
+    def test_repeated_terms_are_deduplicated_in_the_variant(self):
+        variant = lexicon_variant("Rechnung Rechnung")
+        self.assertEqual(variant.terms, ["invoice", "bill"])
+
+    def test_weight_setting_defaults_on_invalid_input(self):
+        with patch.dict(os.environ, {"CROSSLINGUAL_WEIGHT": "nope"}, clear=False):
+            self.assertEqual(crosslingual.weight(), 1.0)
+
+    def test_llm_variant_returns_the_lexicon_fallback(self):
+        query = "which car do we lease at the moment"
+        variant = lexicon_variant(query)
+        # LLM disabled: settings() is None, so the lexicon variant passes through.
+        self.assertIs(crosslingual._llm_variant(query, variant), variant)
+        with (
+            patch.dict(os.environ, {"CROSSLINGUAL_LLM": "true"}, clear=False),
+            patch.object(mail_dual, "translate_with", side_effect=RuntimeError("down")),
+        ):
+            self.assertIs(crosslingual._llm_variant(query, variant), variant)
+
+    def test_personal_settings_defaults_rank_on_invalid_input(self):
+        with patch.dict(os.environ, {"PERSONAL_FACT_RANK": "nope"}, clear=False):
+            self.assertEqual(crosslingual.personal_settings()["rank"], 3)
+
+    def test_family_and_attribute_without_possessive_is_personal(self):
+        self.assertEqual(personal_query("daughter school"), (True, "family:daughter school"))
+
+
+class MergeDuplicatesTests(unittest.TestCase):
+    def test_merge_translated_collapses_repeated_rows_in_both_lists(self):
+        first = row("a.md")
+        merged = merge_translated([first, dict(first)], [dict(first), dict(first)], 10)
+        self.assertEqual([r["path"] for r in merged], ["a.md"])
+
+
+class RetrievalPathTests(unittest.TestCase):
+    def test_lexical_pass_plain_fallback_when_store_rejects_kwargs(self):
+        store = Mock(spec=["search"])
+        store.search.side_effect = [TypeError("no kwargs"), [row("a.md")]]
+        self.assertEqual([r["path"] for r in server._lexical_pass("q", 5, store)], ["a.md"])
+
+    def test_path_restricted_pass_requires_store_support(self):
+        store = Mock(spec=["search"])
+        store.search.side_effect = TypeError("no kwargs")
+        self.assertEqual(server._lexical_pass("q", 5, store, paths=["USER.md"]), [])
+
+    def test_lexical_pass_collapses_duplicate_identities(self):
+        store = Mock(spec=["search"])
+        duplicate = row("a.md")
+        store.search.return_value = [duplicate, dict(duplicate)]
+        self.assertEqual(len(server._lexical_pass("q", 5, store)), 1)
+
+    def test_personal_candidate_failure_keeps_the_lane(self):
+        rows = [row("a.md")]
+        settings = {"paths": ["USER.md"], "rank": 3}
+        with patch.object(server, "_lexical_pass", side_effect=RuntimeError("down")):
+            boosted = server._with_personal_boost(rows, "q", None, Mock(spec=["search"]), settings)
+        self.assertEqual([r["path"] for r in boosted], ["a.md"])
+
+    def test_personal_boost_skips_fetch_when_the_file_is_present(self):
+        rows = [row("r0.md"), row("USER.md", 0.1)]
+        settings = {"paths": ["USER.md"], "rank": 3}
+        with patch.object(server, "_lexical_pass") as fetch:
+            boosted = server._with_personal_boost(rows, "q", None, Mock(spec=["search"]), settings)
+        fetch.assert_not_called()
+        self.assertEqual([r["path"] for r in boosted], ["r0.md", "USER.md"])
+
+
+class StorePathFilterTests(unittest.TestCase):
+    def test_empty_path_filter_returns_nothing(self):
+        store = SQLiteStore()
+        self.addCleanup(store.close)
+        store.upsert_file("a.md", "d", [("c", "H", "alpha", 1)])
+        self.assertEqual(store.search("alpha", paths=[]), [])
+        self.assertEqual(store.search("alpha", paths=["a.md"])[0]["path"], "a.md")
 
 
 if __name__ == "__main__":

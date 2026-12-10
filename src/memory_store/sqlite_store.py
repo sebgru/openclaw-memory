@@ -327,7 +327,7 @@ class SQLiteStore:
             '"' + x + '"' + ("*" if x.casefold() in prefixes else "")
             for x in _lexical_terms(query, self.bilingual_expansion)
         )
-        if not safe:
+        if not safe:  # pragma: no cover - blank queries return above; any term yields a token
             return []
         sql = (
             "SELECT c.*, bm25(chunks_fts) AS rank FROM chunks_fts f JOIN chunks c ON c.id=f.id "
