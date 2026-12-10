@@ -6,6 +6,7 @@ from file mtime. This is not a temporal fact/conflict resolver.
 
 import hashlib
 import math
+import os
 import re
 from datetime import UTC, date, datetime
 from pathlib import PurePosixPath
@@ -118,6 +119,14 @@ def _text(row):
     return " ".join(str(row.get("text", "")).casefold().split())
 
 
+SHORT_DEDUP_MIN_CHARS = 20
+
+
+def _short_dedup_enabled():
+    """``ARCHIVE_SHORT_DEDUP``: also collapse short repeated session/archive copies."""
+    return os.getenv("ARCHIVE_SHORT_DEDUP", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _identities(row):
     text = _text(row)
     content_hash = _metadata(row, "content_hash")
@@ -127,6 +136,15 @@ def _identities(row):
     # Identical boilerplate in distinct documents is not a duplicate document.
     if len(text) >= 80 and row.get("source") in {"session", "archive"}:
         keys.append(("text", hashlib.sha256(text.encode()).hexdigest()))
+    elif (
+        _short_dedup_enabled()
+        and len(text) >= SHORT_DEDUP_MIN_CHARS
+        and row.get("source") in {"session", "archive"}
+        and row.get("heading")
+    ):
+        # Forked session copies of one short message: same heading and same text.
+        digest = hashlib.sha256(f"{row['heading']}|{text}".encode()).hexdigest()
+        keys.append(("text", digest))
     path, _ = canonical_path(row.get("path"))
     if path and text and (row.get("heading") is not None or row.get("line") is not None):
         # Copy-like filenames alone are insufficient: require equal text too.
