@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import titlematch
+from . import crosslingual, titlematch
 from .doc_metadata import DEFAULT_FRONTMATTER_DATE_KEYS
 from .document_indexer import DocumentIndexer, IndexBusyError
 from .embeddings import EmbeddingClient
@@ -468,6 +468,99 @@ def vector_status(selected_store, selected_vector_store, bounded=False):
     return selected_vector_store.diagnostics(selected_store)
 
 
+def _lexical_pass(query, limit, selected_store, *, weight=1.0, engine="translated", **search):
+    """Lexical-only candidates shaped like ``hybrid_search`` rows.
+
+    Used for the auxiliary translated pass and personal-fact candidates: no
+    embedding round trip, so the added latency stays at one FTS query.
+    """
+    try:
+        rows = selected_store.search(query, limit, **search)
+    except TypeError:
+        # Stores without prefix/path support (test doubles) get the plain query.
+        if search.get("paths") is not None:
+            return []
+        rows = selected_store.search(query, limit)
+    max_evidence = max((max(0.0, row.get("score", 0.0)) for row in rows), default=0)
+    results = []
+    seen = set()
+    for rank, row in enumerate(rows, 1):
+        identity = point_id(row["id"])
+        if identity in seen:
+            continue
+        seen.add(identity)
+        score = weight / (RRF_K + rank)
+        evidence = max(0.0, row.get("score", 0.0))
+        results.append(
+            annotate_result(
+                {
+                    **row,
+                    "score": score,
+                    "lexical_score": score,
+                    "semantic_score": 0,
+                    "lexical_evidence": row.get("score", 0),
+                    "semantic_similarity": 0,
+                    "relevance_score": evidence / max_evidence if max_evidence else 0.0,
+                    "exact_match": False,
+                    "engine_ranks": {engine: rank},
+                    "legacy_candidate_score": score,
+                }
+            )
+        )
+    if hasattr(selected_store, "attach_metadata"):
+        results = selected_store.attach_metadata(results)
+    return results
+
+
+def _with_translated_pass(rows, variant, limit, selected_store):
+    """Fuse a lane with its DE<->EN translated pass; failures keep the original lane."""
+    try:
+        translated = _lexical_pass(
+            variant.text,
+            limit,
+            selected_store,
+            weight=crosslingual.weight(),
+            prefix_terms=variant.prefix_terms,
+        )
+    except Exception as exc:
+        logger.warning("translated query pass failed (%s)", type(exc).__name__)
+        return rows
+    return crosslingual.merge_translated(
+        rows,
+        translated,
+        limit,
+        crosslingual.weight(),
+        best_rank=crosslingual.best_rank_variant(variant),
+    )
+
+
+def _with_personal_boost(rows, query, variant, selected_store, settings):
+    """Add personal-fact file candidates when missing, then apply the bounded boost."""
+    present = {str(row.get("path", "")) for row in rows}
+    missing = [path for path in settings["paths"] if path not in present]
+    if missing:
+        terms = " ".join(filter(None, (query, variant.text if variant else "")))
+        try:
+            extra = _lexical_pass(
+                terms,
+                len(missing) * 2,
+                selected_store,
+                engine="personal_fact",
+                prefix_terms=variant.prefix_terms if variant else (),
+                paths=missing,
+            )
+        except Exception as exc:
+            logger.warning("personal fact candidates unavailable (%s)", type(exc).__name__)
+            extra = []
+        floor = min((row.get("score", 0) for row in rows), default=0)
+        for row in extra:
+            # Appended below the lane; the boost decides how far they move.
+            row["score"] = min(row["score"], floor)
+            row["legacy_candidate_score"] = row["score"]
+        rows = rows + extra
+    return crosslingual.apply_personal_boost(rows, settings["paths"], settings["rank"])
+
+
 def annotate_result(result):
     """Attach a source label without reading the artifact itself."""
     path = str(result.get("path", ""))
@@ -681,6 +774,21 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
     lanes = []
     warnings = []
     merged: dict[str, dict] = {}
+    variant = None
+    try:
+        variant = crosslingual.query_variant(query)
+    except Exception as variant_exc:
+        logger.warning("cross-lingual query variant failed (%s)", type(variant_exc).__name__)
+    translated_lanes = crosslingual.lanes_for(variant)
+    is_personal, personal_reason = crosslingual.personal_query(query)
+    personal = crosslingual.personal_settings() if is_personal else None
+    _search_state.query_rewrite = variant.debug() if variant else None
+    _search_state.personal_fact = {
+        "detected": is_personal,
+        "reason": personal_reason,
+        "boost": personal is not None,
+        **(personal or {}),
+    }
     backends = []
     coverage = dict.fromkeys(COVERAGE_SOURCES, "not_searched")
     degraded: dict[str, str] = {}
@@ -701,12 +809,16 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
             coverage["documents"] = "unavailable"
 
     def search_backend(backend):
-        _, selected_store, selected_vector_store, _, _ = backend
+        name, selected_store, selected_vector_store, _, _ = backend
         previous_mode = getattr(_search_state, "rank_fusion", None)
         _search_state.lexical_fallback = False
         _search_state.rank_fusion = mode == "rrf"
         try:
             rows = hybrid_search(query, limit * 3, selected_store, selected_vector_store)
+            if name in translated_lanes:
+                rows = _with_translated_pass(rows, variant, limit * 3, selected_store)
+            if personal and name == "main":
+                rows = _with_personal_boost(rows, query, variant, selected_store, personal)
             return rows, getattr(_search_state, "lexical_fallback", False), None
         except Exception as exc:
             return [], False, exc
@@ -862,6 +974,11 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
             item["fusion_debug"]["post_profile_rank"] = rank
         item.pop("legacy_candidate_score", None)
         item.pop("engine_ranks", None)
+        boost = item.pop("personal_fact_boost", None)
+        if debug and boost and "fusion_debug" in item:
+            item["fusion_debug"]["personal_fact_boost"] = boost
+        elif debug and boost:
+            item["personal_fact_boost"] = boost
         if not debug:
             item.pop("fusion_debug", None)
     return selected, warnings, coverage, degraded
@@ -1190,6 +1307,8 @@ class Handler(BaseHTTPRequestHandler):
             if profile not in {"tool", "prompt"}:
                 return self.send_json(400, {"error": "profile must be one of tool, prompt"})
             _search_state.low_confidence = None
+            _search_state.query_rewrite = None
+            _search_state.personal_fact = None
             nimble_reset_status()
             debug = params.get("debug", ["0"])[0] == "1"
             try:
@@ -1229,6 +1348,13 @@ class Handler(BaseHTTPRequestHandler):
                 payload["degraded"] = degraded
             if warnings:
                 payload["warnings"] = warnings
+            if debug:
+                query_rewrite = getattr(_search_state, "query_rewrite", None)
+                personal_fact = getattr(_search_state, "personal_fact", None)
+                if query_rewrite:
+                    payload["query_rewrite"] = query_rewrite
+                if personal_fact:
+                    payload["personal_fact"] = personal_fact
             rerank_status = nimble_last_status()
             # Default-off deployments keep their payload unchanged.
             if rerank_status is not None and rerank_status["status"] != "disabled":

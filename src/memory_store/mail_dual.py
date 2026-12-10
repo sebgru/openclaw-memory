@@ -32,11 +32,11 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("translation redirects forbidden")
 
 
-def settings():
+def settings(enabled_var="MAIL_DUAL_LANGUAGE", prefix="MAIL_TRANSLATE", default_timeout=1.5):
     """Explicit enablement plus a fixed local-host allowlist; never a cloud URL."""
-    if os.getenv("MAIL_DUAL_LANGUAGE", "").lower() not in {"1", "true"}:
+    if os.getenv(enabled_var, "").lower() not in {"1", "true", "on", "yes"}:
         return None
-    endpoint = os.getenv("MAIL_TRANSLATE_URL", "http://ollama-rerank:11434").strip()
+    endpoint = os.getenv(f"{prefix}_URL", "http://ollama-rerank:11434").strip()
     try:
         parsed = urlparse(endpoint)
         _ = parsed.port
@@ -58,12 +58,12 @@ def settings():
     ):
         return None
     try:
-        deadline = float(os.getenv("MAIL_TRANSLATE_TIMEOUT", "1.5"))
+        deadline = float(os.getenv(f"{prefix}_TIMEOUT", str(default_timeout)))
     except ValueError:
         return None
     if not math.isfinite(deadline) or deadline <= 0:
         return None
-    model = os.getenv("MAIL_TRANSLATE_MODEL", "qwen2.5vl:3b").strip()
+    model = os.getenv(f"{prefix}_MODEL", "qwen2.5vl:3b").strip()
     if not model or "cloud" in model.lower():
         return None
     return endpoint.rstrip("/") + "/api/chat", model, min(deadline, MAX_DEADLINE)
@@ -96,7 +96,7 @@ def _chat(query, prompt, config, *, tokens=160):
     return content.strip() if isinstance(content, str) else None
 
 
-def _request(query, config):
+def _request(query, config, kind="email search query"):
     # Existing detector with a query-sized evidence threshold; ambiguous keyword
     # queries fall back to local classification, inside the SAME total deadline.
     language = detect_language(query, min_stopword_hits=1)
@@ -107,7 +107,7 @@ def _request(query, config):
     source, target = ("English", "German") if language == "en" else ("German", "English")
     translated = _chat(
         query,
-        f"Translate this {source} email search query into concise, idiomatic {target} search keywords. "
+        f"Translate this {source} {kind} into concise, idiomatic {target} search keywords. "
         "Use established terminology for administrative correspondence, contracts, bills and notices, "
         "rather than literal word-for-word phrases. Preserve all entities, brands, dates, "
         "numbers and constraints. Return only the translation, without explanation or extra "
@@ -125,14 +125,18 @@ def _request(query, config):
 
 def translate(query):
     """Return the other-language query, or None without changing original results."""
-    config = settings()
+    return translate_with(query, settings())
+
+
+def translate_with(query, config, kind="email search query"):
+    """Bounded translation with an explicit, already validated config."""
     if config is None or not 1 <= len(query) <= 2000 or not _slots.acquire(blocking=False):
         return None
     result: queue.Queue = queue.Queue(maxsize=1)
 
     def run():
         try:
-            result.put(_request(query, config))
+            result.put(_request(query, config, kind))
         except Exception:
             result.put(None)
         finally:

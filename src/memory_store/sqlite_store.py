@@ -318,15 +318,30 @@ class SQLiteStore:
             db.row_factory = sqlite3.Row
             yield db
 
-    def search(self, query, limit=10):
+    def search(self, query, limit=10, prefix_terms=(), paths=None):
+        """FTS5 OR search; ``prefix_terms`` match as ``"term"*``, ``paths`` restricts files."""
         if not query.strip():
             return []
-        safe = " OR ".join('"' + x + '"' for x in _lexical_terms(query, self.bilingual_expansion))
+        prefixes = {term.casefold() for term in prefix_terms}
+        safe = " OR ".join(
+            '"' + x + '"' + ("*" if x.casefold() in prefixes else "")
+            for x in _lexical_terms(query, self.bilingual_expansion)
+        )
+        if not safe:  # pragma: no cover - blank queries return above; any term yields a token
+            return []
+        sql = (
+            "SELECT c.*, bm25(chunks_fts) AS rank FROM chunks_fts f JOIN chunks c ON c.id=f.id "
+            "WHERE chunks_fts MATCH ?"
+        )
+        args: list = [safe]
+        if paths is not None:
+            paths = list(paths)
+            if not paths:
+                return []
+            sql += " AND c.path IN (" + ",".join("?" * len(paths)) + ")"
+            args.extend(paths)
         with self._read_connection() as db:
-            rows = db.execute(
-                "SELECT c.*, bm25(chunks_fts) AS rank FROM chunks_fts f JOIN chunks c ON c.id=f.id WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?",
-                (safe, limit),
-            ).fetchall()
+            rows = db.execute(sql + " ORDER BY rank LIMIT ?", (*args, limit)).fetchall()
         return [
             {
                 "id": r["id"],

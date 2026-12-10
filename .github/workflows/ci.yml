@@ -48,7 +48,12 @@ jobs:
       - name: Install dependencies
         run: pip install .[dev]
       - name: Run tests with coverage
-        run: pytest --cov=memory_store --cov-report=xml --cov-report=term-missing
+        run: pytest --cov=memory_store --cov-report=xml --cov-report=term-missing --cov-precision=2
+      - name: Enforce coverage floor
+        # pytest-cov compares the total rounded to --cov-precision (default 0), so a
+        # 98.82% run rounds to 99 and passes. This step re-checks the recorded data
+        # independently and exits non-zero when the floor is missed.
+        run: coverage report --fail-under=99 --precision=2
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         with:
