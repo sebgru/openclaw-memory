@@ -965,7 +965,7 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
         results = sorted(merged.values(), key=lambda item: item["score"], reverse=True)
         results = nimble_rerank(query, results)
     if mode == "rrf" and titlematch.promote_enabled():
-        results = titlematch.promote(results, titlematch.concepts(query))
+        results = titlematch.promote(results, titlematch.concepts(query, variant))
     # Legacy/main evaluates only delivered rows; RRF keeps query-level evidence.
     _search_state.low_confidence = is_low_confidence(results) if mode == "rrf" else None
     selected = apply_search_profile(results, limit, profile)
