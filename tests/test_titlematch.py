@@ -36,6 +36,14 @@ class ConceptTests(unittest.TestCase):
     def test_duplicates_collapse(self):
         self.assertEqual(titlematch.concepts("lease Lease LEASE"), [{"lease"}])
 
+    def test_possessive_owner_is_dropped(self):
+        # "wife's" loses the possessive suffix; "wife" stays as a concept.
+        self.assertEqual(titlematch.concepts("my wife's passport"), [{"wife"}, {"passport"}])
+
+    def test_variant_entries_without_a_source_are_ignored(self):
+        variant = SimpleNamespace(translated=["leasing", "lease->leasing"])
+        self.assertEqual(titlematch.concepts("lease", variant), [{"lease", "leasing"}])
+
 
 class MatchTests(unittest.TestCase):
     def setUp(self):
@@ -88,6 +96,18 @@ class MatchTests(unittest.TestCase):
         with patch.dict(os.environ, {"TITLE_PROMOTE": "on", "TITLE_COMPOUND": "true"}):
             self.assertTrue(titlematch.promote_enabled())
             self.assertTrue(titlematch.compound_enabled())
+
+    def test_explicit_off_value_beats_the_default(self):
+        with patch.dict(os.environ, {"TITLE_PROMOTE": "off", "TITLE_COMPOUND": "no"}):
+            self.assertFalse(titlematch.promote_enabled())
+            self.assertFalse(titlematch.compound_enabled())
+
+    def test_invalid_numeric_override_falls_back_to_the_default(self):
+        with patch.dict(os.environ, {"TITLE_PROMOTE_MAX": "nope"}):
+            self.assertEqual(titlematch._int("TITLE_PROMOTE_MAX", 7), 7)
+
+    def test_no_concepts_never_matches(self):
+        self.assertFalse(titlematch.is_title_match("docs/anything.md", []))
 
 
 class PromoteTests(unittest.TestCase):
