@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
-from memory_store import server, titlematch
+from memory_store import crosslingual, server, titlematch
 from memory_store.sqlite_store import SQLiteStore
 
 CLEAN_ENV = {
@@ -216,6 +216,58 @@ class ServerHookTests(unittest.TestCase):
             with patch.object(server.titlematch, "promote") as promote:
                 server.unified_search_with_coverage("darlehen", 5, "main", "tool")
         promote.assert_not_called()
+
+
+class ServerHookVariantTests(unittest.TestCase):
+    """The cross-lingual variant's translated spellings also drive title promotion."""
+
+    TARGET = "documents/Finanzen/Darlehen.md"
+
+    def setUp(self):
+        patcher = patch.dict(os.environ, {**CLEAN_ENV, "UNIFIED_FUSION_MODE": "rrf"}, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.store = SQLiteStore()
+        self.addCleanup(self.store.close)
+        # English notes mention the term often; the German-named file mentions it once.
+        for index in range(6):
+            path = f"notes/mention-{index}.md"
+            self.store.upsert_file(path, "d", [(path, "H", "loan terms " * (8 - index), 1)])
+        self.store.upsert_file(self.TARGET, "d", [(self.TARGET, "H", "loan", 1)])
+        variant = crosslingual.QueryVariant(
+            text="darlehen", source="en", target="de", translated=["loan->darlehen"]
+        )
+        for target, name, value in (
+            (server, "store", self.store),
+            (server, "vector_store", None),
+            (server, "archive_store", None),
+            (server, "documents_store", None),
+            (server, "nimble_rerank", lambda query, rows: rows),
+            (server.crosslingual, "query_variant", lambda query: variant),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def search(self):
+        results, *_ = server.unified_search_with_coverage("loan", 10, "main", "tool", debug=True)
+        return [r["path"] for r in results]
+
+    def test_translated_spelling_promotes_file_name_match(self):
+        baseline = self.search()
+        self.assertIn(self.TARGET, baseline)
+        self.assertGreater(baseline.index(self.TARGET), 2)
+        with patch.dict(os.environ, {"TITLE_PROMOTE": "1"}):
+            promoted = self.search()
+        self.assertLessEqual(promoted.index(self.TARGET), 2)
+        self.assertEqual(sorted(promoted), sorted(baseline))
+
+    def test_without_variant_the_query_words_alone_do_not_match(self):
+        with patch.object(server.crosslingual, "query_variant", lambda query: None):
+            baseline = self.search()
+            with patch.dict(os.environ, {"TITLE_PROMOTE": "1"}):
+                self.assertEqual(self.search(), baseline)
+        self.assertGreater(baseline.index(self.TARGET), 2)
 
 
 if __name__ == "__main__":
