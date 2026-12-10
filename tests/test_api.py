@@ -96,12 +96,12 @@ class ApiTests(unittest.TestCase):
             server.store.search = lambda query, limit: [
                 {
                     "id": "invoice",
-                    "text": "Denon AVR-X1700HDAB invoice",
+                    "text": "Acme RCV-Z4200QXAB invoice",
                     "path": "receipt.md",
                     "score": 0.0,
                 }
             ]
-            results = server.hybrid_search("Denon AVR-X1700HDAB", 2, server.store, Semantic())
+            results = server.hybrid_search("Acme RCV-Z4200QXAB", 2, server.store, Semantic())
             self.assertEqual(results[0]["id"], "invoice")
             self.assertTrue(results[0]["exact_match"])
         finally:
@@ -113,7 +113,7 @@ class ApiTests(unittest.TestCase):
                 return [
                     {
                         "id": f"generic-{i}",
-                        "text": "Denon receiver overview",
+                        "text": "Acme receiver overview",
                         "path": f"{i}.md",
                         "score": 1.0,
                     }
@@ -124,13 +124,13 @@ class ApiTests(unittest.TestCase):
                 return [
                     {
                         "id": "invoice",
-                        "text": "Denon AVR-X1700HDAB invoice",
+                        "text": "Acme RCV-Z4200QXAB invoice",
                         "path": "invoice.md",
                         "score": 0.0,
                     }
                 ]
 
-        results = server.hybrid_search("Denon AVR-X1700HDAB", 1, CandidateStore(), None)
+        results = server.hybrid_search("Acme RCV-Z4200QXAB", 1, CandidateStore(), None)
         self.assertEqual(results[0]["id"], "invoice")
         self.assertTrue(results[0]["exact_match"])
 
@@ -150,13 +150,13 @@ class ApiTests(unittest.TestCase):
             selected.upsert_file(
                 "sessions/mat.md",
                 "digest",
-                [("mat", "Telegram", "fyssmatte X3 fahrerseite hinten", 4)],
+                [("mat", "Telegram", "fyssmatte Z7 fahrerseite hinten", 4)],
             )
-            results = server.hybrid_search("die fussmatte X3", 3, selected, None)
+            results = server.hybrid_search("die fussmatte Z7", 3, selected, None)
             self.assertEqual(len(results), 1)
             self.assertEqual(results[0]["path"], "sessions/mat.md")
             self.assertTrue(results[0]["fuzzy_match"])
-            # FTS finds only the exact X3 token; fuzzy score adds separate
+            # FTS finds only the exact Z7 token; fuzzy score adds separate
             # retrieval evidence without pretending the misspelled word matched.
             self.assertLess(results[0]["lexical_evidence"], 0.01)
             self.assertGreater(results[0]["fuzzy_score"], 0)
@@ -171,16 +171,16 @@ class ApiTests(unittest.TestCase):
         try:
             for path, text in [
                 ("yoga.md", "Matte Yoga Training Fitness"),
-                ("bmw.md", "BMW X3 elektrische Heckklappe Ladekante"),
-                ("mat.md", "fyssmatte X3 fahrerseite hinten"),
+                ("acme.md", "ACME Z7 elektrische Heckklappe Ladekante"),
+                ("mat.md", "fyssmatte Z7 fahrerseite hinten"),
             ]:
                 selected.upsert_file(path, "digest", [(path, "H", text, 1)])
-            results = server.hybrid_search("die fussmatte X3", 3, selected, None)
+            results = server.hybrid_search("die fussmatte Z7", 3, selected, None)
             self.assertEqual(results[0]["path"], "mat.md")
             self.assertTrue(results[0]["fuzzy_match"])
             by_path = {r["path"]: r for r in results}
             self.assertNotIn("yoga.md", by_path)
-            self.assertFalse(by_path.get("bmw.md", {}).get("fuzzy_match", False))
+            self.assertFalse(by_path.get("acme.md", {}).get("fuzzy_match", False))
             # A fuzzy-only hit must not count as lexical evidence.
             only = server.hybrid_search("fussmatte", 3, selected, None)
             self.assertEqual([r["path"] for r in only], ["mat.md"])
@@ -196,16 +196,16 @@ class ApiTests(unittest.TestCase):
             selected.upsert_file(
                 "sessions/mat.md",
                 "digest",
-                [("mat", "Telegram", "die fyssmatte X3 fahrerseite hinten original BMW", 4)],
+                [("mat", "Telegram", "die fyssmatte Z7 fahrerseite hinten original ACME", 4)],
             )
             for i in range(100):
                 selected.upsert_file(
-                    f"bmw/{i:03}.md",
+                    f"acme/{i:03}.md",
                     "digest",
-                    [(f"bmw{i}", "BMW", f"die BMW X3 elektrische Heckklappe {i}", 1)],
+                    [(f"acme{i}", "ACME", f"die ACME Z7 elektrische Heckklappe {i}", 1)],
                 )
 
-            results = server.hybrid_search("die fussmatte X3", 10, selected, None)
+            results = server.hybrid_search("die fussmatte Z7", 10, selected, None)
             self.assertEqual(results[0]["path"], "sessions/mat.md")
             self.assertTrue(results[0]["fuzzy_match"])
             self.assertFalse(results[0]["exact_match"])
@@ -222,13 +222,13 @@ class ApiTests(unittest.TestCase):
         selected = SQLiteStore()
         try:
             selected.upsert_file(
-                "exact.md", "d", [("exact", "H", "fussmatte X3 exakte Treffer", 1)]
+                "exact.md", "d", [("exact", "H", "fussmatte Z7 exakte Treffer", 1)]
             )
             for i in range(30):
                 selected.upsert_file(
                     f"typo{i}.md", "d", [(f"t{i}", "H", f"fyssmatte Notiz {i}", 1)]
                 )
-            results = server.hybrid_search("fussmatte X3", 5, selected, None)
+            results = server.hybrid_search("fussmatte Z7", 5, selected, None)
             self.assertEqual(results[0]["path"], "exact.md")
             self.assertFalse(results[0].get("fuzzy_match", False))
             self.assertTrue(all(r.get("fuzzy_score", 0) <= 1 / 61 for r in results))

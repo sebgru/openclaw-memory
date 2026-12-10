@@ -38,34 +38,34 @@ class CoreTests(unittest.TestCase):
 
     def test_search_exact_uses_bounded_fts_term_intersection(self):
         self.store.upsert_file(
-            "invoice.md", "digest", [("target", "Receipt", "Denon AVR-X1700HDAB invoice", 1)]
+            "invoice.md", "digest", [("target", "Receipt", "Acme RCV-Z4200QXAB invoice", 1)]
         )
         self.store.upsert_file(
-            "overview.md", "other", [("generic", "Overview", "Denon receiver overview", 1)]
+            "overview.md", "other", [("generic", "Overview", "Acme receiver overview", 1)]
         )
-        results = self.store.search_exact("Denon AVR-X1700HDAB", limit=500)
+        results = self.store.search_exact("Acme RCV-Z4200QXAB", limit=500)
         self.assertEqual([row["id"] for row in results], ["target"])
 
     def test_fuzzy_search_recovers_german_typo_and_remains_separate(self):
         self.store.upsert_file(
             "sessions/mat.md",
             "digest",
-            [("mat", "Telegram", "fyssmatte X3 fahrerseite hinten", 4)],
+            [("mat", "Telegram", "fyssmatte Z7 fahrerseite hinten", 4)],
         )
-        rows = self.store.search_fuzzy("die fussmatte X3", limit=5)
+        rows = self.store.search_fuzzy("die fussmatte Z7", limit=5)
         self.assertEqual([row["path"] for row in rows], ["sessions/mat.md"])
         self.assertTrue(rows[0]["fuzzy_match"])
-        lexical = self.store.search("die fussmatte X3")
+        lexical = self.store.search("die fussmatte Z7")
         self.assertEqual([row["path"] for row in lexical], ["sessions/mat.md"])
-        self.assertLess(lexical[0]["score"], 0.01)  # only the exact X3 token matched
+        self.assertLess(lexical[0]["score"], 0.01)  # only the exact Z7 token matched
         self.store.delete_file("sessions/mat.md")
-        self.assertEqual(self.store.search_fuzzy("die fussmatte X3"), [])
+        self.assertEqual(self.store.search_fuzzy("die fussmatte Z7"), [])
 
     def test_fuzzy_search_negative_controls(self):
         for path, text in [
             ("steuer.md", "Steuererklaerung Abgabe Finanzamt"),
             ("yoga.md", "Matte Yoga Training Fitness"),
-            ("bmw.md", "BMW X3 elektrische Heckklappe"),
+            ("acme.md", "ACME Z7 elektrische Heckklappe"),
         ]:
             self.store.upsert_file(path, "digest", [(path, "H", text, 1)])
         # Unrelated query, exact-word hit, and a merely similar-looking word
@@ -77,11 +77,11 @@ class CoreTests(unittest.TestCase):
     def test_fuzzy_bmw_and_matte_negatives_do_not_match_target_query(self):
         for path, text in [
             ("yoga.md", "Matte Yoga Training Fitness"),
-            ("bmw.md", "BMW X3 elektrische Heckklappe Ladekante"),
-            ("mat.md", "fyssmatte X3 fahrerseite hinten"),
+            ("acme.md", "ACME Z7 elektrische Heckklappe Ladekante"),
+            ("mat.md", "fyssmatte Z7 fahrerseite hinten"),
         ]:
             self.store.upsert_file(path, "digest", [(path, "H", text, 1)])
-        rows = self.store.search_fuzzy("die fussmatte X3", limit=5)
+        rows = self.store.search_fuzzy("die fussmatte Z7", limit=5)
         self.assertEqual([row["path"] for row in rows], ["mat.md"])
         self.assertEqual(self.store.search_fuzzy("Matratze kaufen"), [])
 
@@ -104,7 +104,7 @@ class CoreTests(unittest.TestCase):
     def test_fuzzy_index_backfills_existing_database(self):
         path = self.root / "legacy.db"
         legacy = SQLiteStore(path, enable_fuzzy=False)
-        legacy.upsert_file("mat.md", "d", [("m", "H", "fyssmatte X3", 1)])
+        legacy.upsert_file("mat.md", "d", [("m", "H", "fyssmatte Z7", 1)])
         legacy.close()
         upgraded = SQLiteStore(path)
         rows = upgraded.search_fuzzy("fussmatte")
