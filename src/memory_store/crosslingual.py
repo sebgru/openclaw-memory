@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -488,8 +489,35 @@ _ATTRIBUTE_V2 = frozenset(
 _STRONG_PHRASES_V2 = ("place of birth",)
 
 
+_names_provider = None
+_names_cache: frozenset[str] = frozenset()
+_names_expires = 0.0
+
+
+def set_personal_names_provider(provider):
+    """Inject the preferred fact-store source and reset its five-minute cache."""
+    global _names_provider, _names_expires, _names_cache
+    _names_provider, _names_expires, _names_cache = provider, 0.0, frozenset()
+
+
+def _fact_names():
+    global _names_expires, _names_cache
+    if _names_provider is None:
+        return frozenset()
+    now = time.monotonic()
+    if now >= _names_expires:
+        try:
+            _names_cache = frozenset(
+                fold(token) for name in _names_provider() for token in _TOKEN.findall(name)
+            )
+        except Exception:
+            _names_cache = frozenset()
+        _names_expires = now + 300
+    return _names_cache
+
+
 def personal_names() -> frozenset[str]:
-    """Owner/family first names from configuration (never built in).
+    """Owner/family names from the preferred fact store and configuration.
 
     ``PERSONAL_FACT_NAMES`` is a comma-separated list; ``PERSONAL_FACT_NAMES_FILE`` is the
     path of a UTF-8 file with names separated by commas or newlines (``#`` starts a comment
@@ -504,7 +532,9 @@ def personal_names() -> frozenset[str]:
             raw = raw + "," + ",".join(lines)
         except (OSError, UnicodeError):
             pass
-    return frozenset(fold(n.strip()) for n in raw.replace("\n", ",").split(",") if n.strip())
+    return _fact_names() | frozenset(
+        fold(n.strip()) for n in raw.replace("\n", ",").split(",") if n.strip()
+    )
 
 
 def personal_query(query: str) -> tuple[bool, str | None]:

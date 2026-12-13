@@ -256,3 +256,54 @@ def fuse_scopes(lanes, today=None, *, identity_cache=None, group_members=None):
     for rank, item in enumerate(results, 1):
         item["fusion_debug"]["post_fusion_rank"] = rank
     return results
+
+
+def demote_document_variants(rows):
+    """Move related document variants beyond the first ten positions."""
+    if os.getenv("DOCUMENT_VARIANT_DEDUP", "").strip().lower() not in {"1", "true", "yes", "on"}:
+        return rows
+    kept, deferred = [], []
+    deep_copies: set[int] = set()
+    seen: list[tuple[str, str, str]] = []
+    for index, row in enumerate(rows):
+        path = PurePosixPath(str(row.get("path") or ""))
+        heading = str(row.get("heading") or "").strip().casefold()
+        stem = path.stem.casefold()
+        eligible = row.get("source") == "document" and heading and stem and row.get("path")
+
+        def related(other, path=path, heading=heading, stem=stem):
+            directory, title, name = other
+            return (
+                directory == str(path.parent).casefold()
+                and title == heading
+                and (
+                    stem.startswith(name + "_")
+                    or stem.startswith(name + "-")
+                    or name.startswith(stem + "_")
+                    or name.startswith(stem + "-")
+                )
+            )
+
+        is_copy = bool(eligible and any(related(other) for other in seen))
+        if index < 10 and is_copy:
+            deferred.append(row)
+        else:
+            if index >= 10 and is_copy:
+                deep_copies.add(id(row))
+            kept.append(row)
+        if eligible and not any(related(other) for other in seen):
+            seen.append((str(path.parent).casefold(), heading, stem))
+    if not deferred:
+        return rows
+    original_survivors = 10 - len(deferred)
+    candidates = kept[original_survivors:]
+    fillers = [row for row in candidates if id(row) not in deep_copies][: len(deferred)]
+    if len(fillers) < len(deferred):
+        return rows
+    filler_ids = {id(row) for row in fillers}
+    return (
+        kept[:original_survivors]
+        + fillers
+        + deferred
+        + [row for row in candidates if id(row) not in filler_ids]
+    )

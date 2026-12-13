@@ -1454,3 +1454,141 @@ def test_startup_fact_path_validation_in_process(tmp_path):
             else:
                 os.environ[key] = value
         importlib.reload(server)
+
+
+def test_personal_names_from_fact_store(store, monkeypatch):
+    from memory_store import crosslingual
+
+    facts = [
+        claim(
+            901,
+            source="owner_stated",
+            predicate="identity.full_name",
+            value="Érika (Rika) Vale",
+            privacy_class="personal",
+        ),
+        claim(
+            902,
+            source="owner_stated",
+            predicate="family.child",
+            item_key="person:child_test",
+            value="person:child_test",
+            value_type="entity_ref",
+            privacy_class="family",
+        ),
+        claim(
+            903,
+            source="owner_stated",
+            subject="person:child_test",
+            predicate="identity.full_name",
+            value="Milo Vale",
+            privacy_class="personal",
+        ),
+    ]
+    with store._db() as db:
+        for fact in facts:
+            store._save(db, fact, "add", None)
+    monkeypatch.setattr(server, "fact_store", store)
+    monkeypatch.delenv("PERSONAL_FACT_NAMES", raising=False)
+    monkeypatch.delenv("PERSONAL_FACT_NAMES_FILE", raising=False)
+    crosslingual.set_personal_names_provider(server._personal_fact_names)
+    try:
+        assert crosslingual.personal_names() == frozenset({"erika", "rika", "vale", "milo"})
+    finally:
+        crosslingual.set_personal_names_provider(server._personal_fact_names)
+
+
+def test_personal_name_provider_failure_and_absent():
+    from memory_store import crosslingual
+
+    try:
+        crosslingual.set_personal_names_provider(None)
+        assert crosslingual._fact_names() == frozenset()
+
+        def fail():
+            raise RuntimeError("unavailable")
+
+        crosslingual.set_personal_names_provider(fail)
+        assert crosslingual._fact_names() == frozenset()
+    finally:
+        crosslingual.set_personal_names_provider(server._personal_fact_names)
+
+
+def test_personal_fact_names_unresolved(store, monkeypatch):
+    facts = [
+        claim(
+            901,
+            source="owner_stated",
+            predicate="family.child",
+            item_key="person:child_test",
+            value="person:child_test",
+            value_type="entity_ref",
+            privacy_class="family",
+        ),
+    ]
+    with store._db() as db:
+        for fact in facts:
+            store._save(db, fact, "add", None)
+    monkeypatch.setattr(server, "fact_store", store)
+    monkeypatch.setattr(store, "read", lambda *a, **k: {"state": "unresolved", "current": None})
+    assert server._personal_fact_names() == []
+    monkeypatch.setattr(
+        store,
+        "read",
+        lambda *a, **k: {
+            "state": "resolved",
+            "current": {"status": "current", "value_type": "string", "value": "X"},
+        },
+    )
+    assert server._personal_fact_names() == ["X"]
+
+
+def test_personal_names_enumerate_family_set_keys(store, monkeypatch):
+    facts = [
+        claim(
+            2001,
+            source="owner_stated",
+            predicate="identity.full_name",
+            value="Avery Linden",
+            privacy_class="personal",
+        )
+    ]
+    for i, (predicate, key, subject, name) in enumerate(
+        [
+            ("family.spouse", "partner-slot", "person:partner", "Blair Linden"),
+            ("family.child", "first-slot", "person:first", "Casey Linden"),
+            ("family.child", "second-slot", "person:second", "Drew Linden"),
+        ],
+        1,
+    ):
+        facts.append(
+            claim(
+                2001 + i * 2,
+                source="owner_stated",
+                predicate=predicate,
+                item_key=key,
+                value=subject,
+                value_type="entity_ref",
+                privacy_class="family",
+            )
+        )
+        facts.append(
+            claim(
+                2002 + i * 2,
+                source="owner_stated",
+                subject=subject,
+                predicate="identity.full_name",
+                value=name,
+                privacy_class="personal",
+            )
+        )
+    with store._db() as db:
+        for fact in facts:
+            store._save(db, fact, "add", None)
+    monkeypatch.setattr(server, "fact_store", store)
+    assert set(server._personal_fact_names()) == {
+        "Avery Linden",
+        "Blair Linden",
+        "Casey Linden",
+        "Drew Linden",
+    }
