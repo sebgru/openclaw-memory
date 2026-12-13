@@ -816,3 +816,24 @@ def server_search_rrf(server, main, documents, hybrid):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_document_variants_pairwise_in_unified_search(monkeypatch):
+    documents = object()
+    rows = [
+        hit("root", "document", path="docs/Contract_signed.pdf", heading="Contract", score=100),
+        hit("variant", "document", path="docs/Contract.pdf", heading="Contract", score=99),
+        hit("chain", "document", path="docs/Contract_extra.pdf", heading="Contract", score=98),
+    ]
+    rows += [hit(f"other{i}", "document", score=90 - i) for i in range(11)]
+    monkeypatch.setenv("DOCUMENT_VARIANT_DEDUP", "true")
+    monkeypatch.setattr(server, "documents_store", documents)
+    monkeypatch.setattr(server, "hybrid_search", lambda *args: rows)
+    monkeypatch.setattr(server, "nimble_rerank", lambda q, candidates: candidates)
+    for mode in ("rrf", "legacy"):
+        monkeypatch.setenv("UNIFIED_FUSION_MODE", mode)
+        result, _ = server.unified_search("topic", 20, "documents")
+        paths = [r["path"] for r in result]
+        assert len(paths) == len(rows)
+        assert paths.index("docs/Contract_extra.pdf") < 10
+        assert paths.index("docs/Contract.pdf") >= 10

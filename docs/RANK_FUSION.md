@@ -65,9 +65,9 @@ age; top-level fields and nested `metadata` are supported.
 
 An explicit equal chunk `content_hash` groups duplicates. Bare normalized text
 alone groups only session/archive rows and only for at least 80 characters.
-With `ARCHIVE_SHORT_DEDUP=true` (default off), session/archive rows of at least 20 characters
+In RRF mode only, with `ARCHIVE_SHORT_DEDUP=true` (default off), session/archive rows of at least 20 characters
 also group when both the heading and the normalized text are equal, which collapses forked
-session copies of one short message. Rows without a heading are not grouped.
+session copies of one short message. Rows without a heading are not grouped by this short-text rule. Legacy ranking does not use this flag.
 Identical boilerplate chunks in different documents or ordinary notes are not
 merged just because the text matches. Copy-normalized path + heading + line must
 also have **equal normalized text**; different versions such as `q3.md` and
@@ -154,3 +154,5 @@ row and reused, candidate-legacy debug sorting is debug-only, and unchanged
 Nimble results reuse the first fused grouping. Profile scripts/results stay in
 the private task outputs, with synthetic fixtures only. No production latency
 claim or default-promotion approval follows.
+
+`DOCUMENT_VARIANT_DEDUP=true` (default off) applies in both modes after reranking. It keeps the highest-ranked document and moves related variants below the top 10 without dropping them. Variants share a directory and heading, and one filename stem starts with the other followed by `_` or `-`; content and line do not matter. Only copies in the original top 10 are demoted. Deep copies never move up; if fewer than ten non-copy candidates exist, the original order is retained.

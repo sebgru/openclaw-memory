@@ -175,6 +175,46 @@ fact_store = FactStore(
     recency_days=int(os.getenv("MEMORY_FACTS_RECENCY_DAYS", "60")) if FACTS_ENABLED else 60,
     timezone=os.getenv("MEMORY_FACTS_TIMEZONE", "UTC") if FACTS_ENABLED else "UTC",
 )
+
+
+def _personal_fact_names():
+    """Resolve owner and current family names without modifying the fact store."""
+    from pathlib import Path
+
+    store = fact_store
+    if not store.enabled or not os.path.exists(store.path):
+        return []
+    subjects = {"person:owner"}
+    with sqlite3.connect(Path(store.path).resolve().as_uri() + "?mode=ro", uri=True) as db:
+        slots = db.execute(
+            "SELECT DISTINCT predicate, item_key FROM facts WHERE subject=? "
+            "AND predicate IN (?, ?) AND item_key IS NOT NULL",
+            ("person:owner", "family.spouse", "family.child"),
+        ).fetchall()
+    for predicate, key in slots:
+        result = store.read("person:owner", predicate, item_key=key)
+        fact = result.get("current")
+        if (
+            result["state"] in {"resolved", "resolved_stale"}
+            and fact
+            and fact["status"] == "current"
+        ):
+            if fact["value_type"] == "entity_ref" and isinstance(fact["value"], str):
+                subjects.add(fact["value"])
+    names = []
+    for subject in subjects:
+        result = store.read(subject, "identity.full_name")
+        fact = result.get("current")
+        if (
+            result["state"] in {"resolved", "resolved_stale"}
+            and fact
+            and fact["status"] == "current"
+        ):
+            names.append(fact["value"])
+    return names
+
+
+crosslingual.set_personal_names_provider(_personal_fact_names)
 if FACTS_ENABLED and not FACTS_TOKEN:
     logger.warning("facts enabled without a token; all fact endpoints fail closed")
 
@@ -966,6 +1006,9 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
         results = nimble_rerank(query, results)
     if mode == "rrf" and titlematch.promote_enabled():
         results = titlematch.promote(results, titlematch.concepts(query, variant))
+    from .fusion import demote_document_variants
+
+    results = demote_document_variants(results)
     # Legacy/main evaluates only delivered rows; RRF keeps query-level evidence.
     _search_state.low_confidence = is_low_confidence(results) if mode == "rrf" else None
     selected = apply_search_profile(results, limit, profile)
