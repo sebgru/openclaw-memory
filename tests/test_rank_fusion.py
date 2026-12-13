@@ -121,6 +121,49 @@ class RankFusionTests(unittest.TestCase):
         a["text"] = b["text"] = "okay"
         self.assertEqual(len(fuse_scopes([("main", [a]), ("archive", [b])])), 2)
 
+    def test_short_copy_dedup_is_off_by_default(self):
+        text = "please send the quarterly report to Max"
+        a = hit("a", "session", text=text, heading="User")
+        b = hit("b", "archive", text=text, heading="User")
+        with patch.dict(os.environ, {"ARCHIVE_SHORT_DEDUP": ""}):
+            self.assertEqual(len(fuse_scopes([("main", [a]), ("archive", [b])])), 2)
+        with patch.dict(os.environ, {"ARCHIVE_SHORT_DEDUP": "false"}):
+            self.assertEqual(len(fuse_scopes([("main", [a]), ("archive", [b])])), 2)
+
+    def test_short_copy_dedup_collapses_same_heading_and_text(self):
+        text = "Please send the quarterly report to Max"
+        a = hit("a", "session", text=text, heading="User")
+        b = hit("b", "archive", text=text.upper(), heading="User")
+        with patch.dict(os.environ, {"ARCHIVE_SHORT_DEDUP": "true"}):
+            results = fuse_scopes([("main", [a]), ("archive", [b])])
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["fusion_debug"]["duplicates_collapsed"], 1)
+
+    def test_short_copy_dedup_keeps_distinct_rows(self):
+        text = "please send the quarterly report to Max"
+        base = hit("a", "session", text=text, heading="User")
+        cases = {
+            "other heading": hit("b", "archive", text=text, heading="Assistant"),
+            "other text": hit("c", "archive", text=text + " today", heading="User"),
+            "no heading": hit("d", "archive", text=text, heading=None),
+            "too short": hit("e", "archive", text="ok thanks", heading="User"),
+            "document": hit("f", "document", text=text, heading="User"),
+            "notes": hit("g", "memory", text=text, heading="User"),
+        }
+        with patch.dict(os.environ, {"ARCHIVE_SHORT_DEDUP": "on"}):
+            for name, other in cases.items():
+                with self.subTest(name):
+                    self.assertEqual(len(fuse_scopes([("main", [base]), ("archive", [other])])), 2)
+            short = dict(cases["too short"])
+            self.assertEqual(
+                len(
+                    fuse_scopes(
+                        [("main", [{**short, "id": "x", "path": "x.md"}]), ("archive", [short])]
+                    )
+                ),
+                2,
+            )
+
     def test_transitive_groups_require_explicit_identity_bridges(self):
         a = hit("a", text="shared", content_hash="chunk-digest")
         b = hit("b", text="shared")

@@ -65,6 +65,9 @@ age; top-level fields and nested `metadata` are supported.
 
 An explicit equal chunk `content_hash` groups duplicates. Bare normalized text
 alone groups only session/archive rows and only for at least 80 characters.
+With `ARCHIVE_SHORT_DEDUP=true` (default off), session/archive rows of at least 20 characters
+also group when both the heading and the normalized text are equal, which collapses forked
+session copies of one short message. Rows without a heading are not grouped.
 Identical boilerplate chunks in different documents or ordinary notes are not
 merged just because the text matches. Copy-normalized path + heading + line must
 also have **equal normalized text**; different versions such as `q3.md` and

@@ -480,20 +480,62 @@ _ATTRIBUTE = _STRONG_ATTRIBUTE | frozenset(
 _STRONG_PHRASES = ("blood type", "date of birth", "how old")
 
 
+# Extra vocabulary used only when ``PERSONAL_DETECT_V2`` is enabled.
+_ATTRIBUTE_V2 = frozenset(
+    "birthplace geburtsort passport passports reisepass reisepasse reisepasses ausweis "
+    "personalausweis".split()
+)
+_STRONG_PHRASES_V2 = ("place of birth",)
+
+
+def personal_names() -> frozenset[str]:
+    """Owner/family first names from configuration (never built in).
+
+    ``PERSONAL_FACT_NAMES`` is a comma-separated list; ``PERSONAL_FACT_NAMES_FILE`` is the
+    path of a UTF-8 file with names separated by commas or newlines (``#`` starts a comment
+    line). Both are merged. An unreadable file is ignored.
+    """
+    raw = os.getenv("PERSONAL_FACT_NAMES", "")
+    path = os.getenv("PERSONAL_FACT_NAMES_FILE", "").strip()
+    if path:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                lines = [ln for ln in handle.read().splitlines() if not ln.lstrip().startswith("#")]
+            raw = raw + "," + ",".join(lines)
+        except (OSError, UnicodeError):
+            pass
+    return frozenset(fold(n.strip()) for n in raw.replace("\n", ",").split(",") if n.strip())
+
+
 def personal_query(query: str) -> tuple[bool, str | None]:
-    """Detect questions about the owner/family's own facts and preferences."""
+    """Detect questions about the owner/family's own facts and preferences.
+
+    With ``PERSONAL_DETECT_V2=true`` a possessive ``'s`` counts like "my", configured names
+    (see :func:`personal_names`) count like family words, and a few more attribute words
+    (birthplace, passport, ID card) are recognised.
+    """
     words = [fold(t) for t in _TOKEN.findall(query)]
     words = [w.strip(".'’-") for w in words]
+    v2 = _flag("PERSONAL_DETECT_V2", False)
+    possessive_s = False
+    names: frozenset[str] = frozenset()
+    if v2:
+        possessive_s = any(w.endswith(("'s", "’s")) for w in words)
+        words = [w[:-2] if w.endswith(("'s", "’s")) else w for w in words]
+        names = personal_names()
     joined = " ".join(words)
-    for phrase in _STRONG_PHRASES:
+    for phrase in _STRONG_PHRASES + (_STRONG_PHRASES_V2 if v2 else ()):
         if phrase in joined:
             return True, f"attribute:{phrase}"
     for word in words:
         if word in _STRONG_ATTRIBUTE or word.startswith("lieblings"):
             return True, f"attribute:{word}"
     possessive = next((w for w in words if w in _POSSESSIVE), None)
-    family = next((w for w in words if w in _FAMILY), None)
-    attribute = next((w for w in words if w in _ATTRIBUTE), None)
+    if possessive is None and possessive_s:
+        possessive = "'s"
+    family = next((w for w in words if w in _FAMILY or w in names), None)
+    attributes = _ATTRIBUTE | _ATTRIBUTE_V2 if v2 else _ATTRIBUTE
+    attribute = next((w for w in words if w in attributes), None)
     if possessive and family:
         return True, f"family:{possessive} {family}"
     if possessive and attribute:
