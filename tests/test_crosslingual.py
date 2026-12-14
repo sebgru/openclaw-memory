@@ -319,6 +319,83 @@ class PersonalTests(unittest.TestCase):
         self.assertEqual(apply_personal_boost(rows, ["USER.md"], 3), rows)
         self.assertEqual(apply_personal_boost([], ["USER.md"], 3), [])
 
+    def test_boost_lifts_best_ranked_chunk_not_first(self):
+        # A long profile section was split: the first chunk is a header/subtitle lead-in
+        # (weak, spread over engines); the later chunk holds the answer (strong in one engine).
+        header = row(
+            "USER.md",
+            0.2,
+            line=1,
+            text="# Alex Example - profile",
+            engine_ranks={"vector": 40, "lexical": 35},
+        )
+        answer = row(
+            "USER.md",
+            0.1,
+            line=30,
+            text="Alex Example lives in Sampletown.",
+            engine_ranks={"lexical": 2},
+        )
+        rows = [row(f"r{i}.md", 10 - i) for i in range(5)] + [header, row("x.md", 0.15), answer]
+        boosted = apply_personal_boost(rows, ["USER.md"], 3)
+        self.assertEqual(boosted[2]["line"], 30)
+        self.assertEqual(boosted[2]["text"], "Alex Example lives in Sampletown.")
+        self.assertEqual(boosted[2]["personal_fact_boost"], {"from_rank": 8, "to_rank": 3})
+        # The header chunk keeps its place and is not marked as boosted.
+        header_after = next(r for r in boosted if r["line"] == 1 and r["path"] == "USER.md")
+        self.assertNotIn("personal_fact_boost", header_after)
+        self.assertEqual(len(boosted), len(rows))
+
+    def test_boost_single_chunk_path_unchanged_behaviour(self):
+        rows = [row(f"r{i}.md", 10 - i) for i in range(5)]
+        rows.insert(4, row("USER.md", 0.1, engine_ranks={"vector": 9}))
+        boosted = apply_personal_boost(rows, ["USER.md"], 2)
+        self.assertEqual(
+            [r["path"] for r in boosted][:3],
+            ["r0.md", "USER.md", "r1.md"],
+        )
+        self.assertEqual(boosted[1]["personal_fact_boost"], {"from_rank": 5, "to_rank": 2})
+        self.assertGreaterEqual(boosted[1]["score"], boosted[2]["score"])
+
+    def test_boost_ignores_non_personal_paths(self):
+        rows = [
+            row("notes/Sampletown-trip.md", 3, engine_ranks={"lexical": 1}),
+            row("a.md", 2),
+            row("b.md", 1),
+            row("c.md", 0.5),
+            row("d.md", 0.4, engine_ranks={"lexical": 1}),
+        ]
+        self.assertEqual(apply_personal_boost(rows, ["USER.md", "MEMORY.md"], 2), rows)
+        self.assertEqual(crosslingual._best_chunk_index(rows, "USER.md"), None)
+        # Input list is not mutated.
+        snapshot = [dict(r) for r in rows]
+        apply_personal_boost(rows, ["USER.md"], 2)
+        self.assertEqual(rows, snapshot)
+
+    def test_boost_tie_picks_earliest_chunk_stably(self):
+        rows = [row(f"r{i}.md", 10 - i) for i in range(4)]
+        rows.append(row("USER.md", 0.3, line=1, engine_ranks={"lexical": 4, "vector": 7}))
+        rows.append(row("USER.md", 0.2, line=12, engine_ranks={"lexical": 4}))
+        rows.append(row("USER.md", 0.1, line=20, engine_ranks={"vector": 4}))
+        self.assertEqual(crosslingual._best_chunk_index(rows, "USER.md"), 4)
+        boosted = apply_personal_boost(rows, ["USER.md"], 2)
+        self.assertEqual(boosted[1]["line"], 1)
+        self.assertEqual(boosted, apply_personal_boost(rows, ["USER.md"], 2))
+
+    def test_best_chunk_index_without_engine_ranks_uses_first_chunk(self):
+        rows = [
+            row("a.md"),
+            row("USER.md", line=1),
+            row("USER.md", line=9),
+            row("MEMORY.md", line=3, engine_ranks={}),
+            row("MEMORY.md", line=5, engine_ranks={"lexical": "n/a"}),
+        ]
+        self.assertEqual(crosslingual._best_chunk_index(rows, "USER.md"), 1)
+        self.assertEqual(crosslingual._best_chunk_index(rows, "MEMORY.md"), 3)
+        # A ranked chunk beats an unranked one even when it comes later.
+        rows[2]["engine_ranks"] = {"lexical": 6}
+        self.assertEqual(crosslingual._best_chunk_index(rows, "USER.md"), 2)
+
 
 class ServerIntegrationTests(unittest.TestCase):
     def setUp(self):
