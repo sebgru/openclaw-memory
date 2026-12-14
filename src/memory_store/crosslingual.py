@@ -593,6 +593,23 @@ def personal_settings() -> dict | None:
     return {"paths": paths, "rank": max(1, rank)} if paths else None
 
 
+def _best_chunk_index(rows: list[dict], path: str) -> int | None:
+    """Index of the file's chunk with the strongest single-engine rank (earliest on ties).
+
+    Lane position alone can pick a short lead-in chunk that matched weakly on many
+    engines over the chunk that holds the fact (strong in one engine).
+    """
+    best: tuple[float, int] | None = None
+    for i, row in enumerate(rows):
+        if str(row.get("path", "")) != path:
+            continue
+        ranks = [r for r in (row.get("engine_ranks") or {}).values() if isinstance(r, int)]
+        key = (float(min(ranks)) if ranks else float("inf"), i)
+        if best is None or key < best:
+            best = key
+    return best[1] if best else None
+
+
 def apply_personal_boost(rows: list[dict], paths: list[str], target_rank: int) -> list[dict]:
     """Lift the best chunk of each personal-fact file to at most ``target_rank``.
 
@@ -603,7 +620,7 @@ def apply_personal_boost(rows: list[dict], paths: list[str], target_rank: int) -
     rows = list(rows)
     slot = target_rank - 1
     for path in paths:
-        index = next((i for i, row in enumerate(rows) if str(row.get("path", "")) == path), None)
+        index = _best_chunk_index(rows, path)
         if index is None:
             continue
         target = min(slot, len(rows) - 1)
