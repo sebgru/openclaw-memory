@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import crosslingual, titlematch
+from . import authority, crosslingual, titlematch
 from .doc_metadata import DEFAULT_FRONTMATTER_DATE_KEYS
 from .document_indexer import DocumentIndexer, IndexBusyError
 from .embeddings import EmbeddingClient
@@ -25,6 +25,7 @@ from .maintenance import database_availability, verify_database
 from .nimble import last_status as nimble_last_status
 from .nimble import rerank as nimble_rerank
 from .nimble import reset_status as nimble_reset_status
+from .nimble import settings as nimble_settings
 from .promotion import PromotionError, candidates, promote
 from .qdrant import QdrantStore, point_id
 from .sqlite_store import SQLiteStore
@@ -601,6 +602,38 @@ def _with_personal_boost(rows, query, variant, selected_store, settings):
     return crosslingual.apply_personal_boost(rows, settings["paths"], settings["rank"])
 
 
+def _with_authority_candidates(rows, query, variant, selected_store, doc_paths):
+    """Append missing authoritative documents below the lane floor (no lift here)."""
+    present = {str(row.get("path", "")) for row in rows}
+    missing = [path for path in doc_paths if path not in present]
+    if not missing:
+        return rows
+    terms = " ".join(filter(None, (query, variant.text if variant else "")))
+    try:
+        extra = _lexical_pass(
+            terms,
+            len(missing) * 2,
+            selected_store,
+            engine="authority",
+            prefix_terms=variant.prefix_terms if variant else (),
+            paths=missing,
+        )
+    except Exception as exc:
+        logger.warning("authority candidates unavailable (%s)", type(exc).__name__)
+        return rows
+    floor = min((row.get("score", 0) for row in rows), default=0)
+    seen = set()
+    kept = []
+    for row in extra:
+        if row.get("path") in seen:
+            continue
+        seen.add(row.get("path"))
+        row["score"] = min(row["score"], floor)
+        row["legacy_candidate_score"] = row["score"]
+        kept.append(row)
+    return rows + kept
+
+
 def annotate_result(result):
     """Attach a source label without reading the artifact itself."""
     path = str(result.get("path", ""))
@@ -822,6 +855,7 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
     translated_lanes = crosslingual.lanes_for(variant)
     is_personal, personal_reason = crosslingual.personal_query(query)
     personal = crosslingual.personal_settings() if is_personal else None
+    authority_settings = authority.settings(query, personal)
     _search_state.query_rewrite = variant.debug() if variant else None
     _search_state.personal_fact = {
         "detected": is_personal,
@@ -829,6 +863,13 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
         "boost": personal is not None,
         **(personal or {}),
     }
+    if authority_settings:
+        _search_state.personal_fact["authority"] = {
+            "paths": len(authority_settings["paths"]),
+            "doc_paths": len(authority_settings["doc_paths"]),
+            "rank": authority_settings["rank"],
+            "max": authority_settings["max"],
+        }
     backends = []
     coverage = dict.fromkeys(COVERAGE_SOURCES, "not_searched")
     degraded: dict[str, str] = {}
@@ -859,6 +900,10 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
                 rows = _with_translated_pass(rows, variant, limit * 3, selected_store)
             if personal and name == "main":
                 rows = _with_personal_boost(rows, query, variant, selected_store, personal)
+            if authority_settings and authority_settings["doc_paths"] and name == "documents":
+                rows = _with_authority_candidates(
+                    rows, query, variant, selected_store, authority_settings["doc_paths"]
+                )
             return rows, getattr(_search_state, "lexical_fallback", False), None
         except Exception as exc:
             return [], False, exc
@@ -975,6 +1020,10 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
         fused_stage = os.getenv("NIMBLE_RERANK_STAGE", "lanes").strip().lower() == "fused"
         reranked = candidates if fused_stage else nimble_rerank(query, candidates)
         if fused_stage:
+            if authority_settings:
+                config = nimble_settings()
+                if config is not None:
+                    canonical = authority.into_rerank_pool(canonical, authority_settings, config[2])
             results = nimble_rerank(query, canonical)
         elif [id(row) for row in reranked] == [id(row) for row in candidates]:
             # Disabled, fallback, and no-op reranking must preserve true ranks.
@@ -1009,6 +1058,8 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
     from .fusion import demote_document_variants
 
     results = demote_document_variants(results)
+    if authority_settings:
+        results = authority.lift(results, authority_settings)
     # Legacy/main evaluates only delivered rows; RRF keeps query-level evidence.
     _search_state.low_confidence = is_low_confidence(results) if mode == "rrf" else None
     selected = apply_search_profile(results, limit, profile)

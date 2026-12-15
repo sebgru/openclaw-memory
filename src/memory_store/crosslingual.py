@@ -488,6 +488,11 @@ _ATTRIBUTE_V2 = frozenset(
 )
 _STRONG_PHRASES_V2 = ("place of birth",)
 
+# First-person singular words: the query is about the owner, not "our"/"your".
+_FIRST_PERSON = frozenset(
+    "my mine me i mein meine meinen meinem meiner meines ich mir mich".split()
+)
+
 
 _names_provider = None
 _names_cache: frozenset[str] = frozenset()
@@ -573,6 +578,16 @@ def personal_query(query: str) -> tuple[bool, str | None]:
     if family and attribute:
         return True, f"family:{family} {attribute}"
     return False, None
+
+
+def owner_targeted(query: str) -> bool:
+    """First-person singular query with no family word or personal name ("my passport")."""
+    words = [fold(t).strip(".'’-") for t in _TOKEN.findall(query)]
+    words = [w[:-2] if w.endswith(("'s", "’s")) else w for w in words]
+    if not any(w in _FIRST_PERSON for w in words):
+        return False
+    names = personal_names()
+    return not any(w in _FAMILY or w in names for w in words)
 
 
 DEFAULT_PERSONAL_FACT_PATHS = "USER.md,MEMORY.md,memory/knowledge/work-preferences.md"
