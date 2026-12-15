@@ -55,6 +55,37 @@ def _lexical_terms(query, expand=False):
     return terms
 
 
+_EDGE_PUNCTUATION = "\"'.,;:!?()[]{}"
+FILLER_MIN_CONTENT_TERMS = 2
+
+
+def filler_stopwords_enabled():
+    """``LEXICAL_FILLER_STOPWORDS`` (default off) trims conversational filler from lexical queries."""
+    return os.getenv("LEXICAL_FILLER_STOPWORDS", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _content_terms(terms):
+    """Return ``(terms, trimmed)`` with conversational filler words removed.
+
+    Function words from the bilingual stopword lists (``the``, ``we``, ``did``, ``der``,
+    ``wir`` ...) are dropped and edge punctuation is stripped (``birth?`` -> ``birth``).
+    Hyphenated tokens stay whole: splitting them pulled unrelated hits into otherwise
+    precise identifier queries. When fewer than ``FILLER_MIN_CONTENT_TERMS`` distinct
+    content terms remain, or nothing would be dropped, the original terms are returned
+    unchanged so short queries keep their full wording.
+    """
+    from .crosslingual import _STOPWORDS_FOLDED, fold
+
+    cleaned = [t for t in (term.strip(_EDGE_PUNCTUATION) for term in terms) if t]
+    content = [t for t in cleaned if fold(t) not in _STOPWORDS_FOLDED]
+    if (
+        len(content) == len(cleaned)
+        or len({t.casefold() for t in content}) < FILLER_MIN_CONTENT_TERMS
+    ):
+        return terms, False
+    return content, True
+
+
 def _fold(text):
     """Casefold and strip diacritics (ß -> ss) for typo comparison."""
     import unicodedata
@@ -323,10 +354,17 @@ class SQLiteStore:
         if not query.strip():
             return []
         prefixes = {term.casefold() for term in prefix_terms}
-        safe = " OR ".join(
-            '"' + x + '"' + ("*" if x.casefold() in prefixes else "")
-            for x in _lexical_terms(query, self.bilingual_expansion)
-        )
+        original = _lexical_terms(query, self.bilingual_expansion)
+        if filler_stopwords_enabled():
+            terms, trimmed = _content_terms(original)
+            rows = self._search_terms(terms, limit, prefixes, paths)
+            if rows or not trimmed:
+                return rows
+            # The content terms match nothing here: fall back to the full query.
+        return self._search_terms(original, limit, prefixes, paths)
+
+    def _search_terms(self, terms, limit, prefixes, paths):
+        safe = " OR ".join('"' + x + '"' + ("*" if x.casefold() in prefixes else "") for x in terms)
         if not safe:  # pragma: no cover - blank queries return above; any term yields a token
             return []
         sql = (
