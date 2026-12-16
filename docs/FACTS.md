@@ -150,10 +150,87 @@ writes workspace memory files.
   Forgetting a replacement never resurrects its superseded predecessor: its old
   exclusive end remains, and now-tombstoned link IDs may remain for audit/history.
   A new assertion needs its own proposal/confirmation.
+- `attest`: attach document evidence to one existing fact (see below). The fact
+  keeps its ID, value, validity, privacy, confirmation and provenance; only
+  `evidence[]` grows.
+
+### Attest: document evidence for a current fact
+
+Which documents back a fact is personal knowledge, so it lives on the fact,
+never in configuration. An `attest` draft names exactly one target and the
+documents that support it:
+
+```json
+{
+  "action": "attest",
+  "target_fact_ids": ["f_0123456789abcdef"],
+  "subject": "person:owner",
+  "predicate": "identity.full_name",
+  "value": "Example Person",
+  "value_type": "string",
+  "unit": null,
+  "valid_from": "2020-01-01",
+  "privacy_class": "personal",
+  "evidence": [
+    {"kind": "document", "ref": "Identity/2025-03-14_Example_Passport_Scan.pdf",
+     "evidence_date": "2025-03-14"}
+  ],
+  "origin": {
+    "session_ref": "session:example#proposal-message",
+    "audience": "owner_private"
+  }
+}
+```
+
+- `evidence` is allowed only on `attest`, which requires it (1–20 items) and
+  exactly one `target_fact_ids` entry. Items take only `kind` (`document`),
+  `ref` and an optional `evidence_date` (date or `null`); no excerpts, locators
+  or other keys.
+- `ref` is a POSIX path relative to `DOCUMENTS_ROOT`: no leading `/` or `~`, no
+  drive letter, URL, backslash, empty/`.`/`..` segment, surrounding whitespace,
+  or control/format character; at most 512 characters. Absolute paths are
+  rejected, not rewritten.
+- When the documents lane is configured, each ref must exist in its index
+  (`files.path`). If the index cannot be read, the draft fails closed.
+- The target must be the open-ended (`valid_to` null) `current`, `owner_stated`
+  fact of the slot. The read-back `value`, `value_type`, `unit`, `valid_from` and
+  `privacy_class` must equal the target's, so the owner sees what is being
+  attested. A draft `valid_to` is refused. Static predicates such as
+  `identity.date_of_birth` can be attested.
+- Refs are de-duplicated within the draft and against the target's existing
+  document provenance and evidence. The returned draft lists only new refs. If
+  none are new, the draft fails (`evidence already attested`). The fact's
+  `evidence` list is capped at 20; an attest that would exceed it fails.
+- `/facts/confirm` re-checks the target and recomputes the new refs. A target
+  that was replaced, ended, retracted or concurrently attested fails, and a
+  fresh draft is needed. On success the evidence items are appended with
+  `extractor: "owner_attest"`, a lifecycle row `attest` (`current` → `current`)
+  is recorded, and the response is `facts: [<updated fact>]` with the same
+  `fact_id`. Stored evidence can only be appended to; reordering, removal and
+  any other field change remain refused as claim mutation.
+- Like every confirm, it refreshes the authority-document cache. The
+  authority prior then sees the new refs (see the README).
+
+#### OpenClaw adapter payload (follow-up in openclaw-memory-adapter)
+
+The adapter (`memory_fact_propose`/`memory_fact_confirm`) lives in a separate
+repository. Until it is updated, the tool path cannot create attest drafts. It
+needs:
+
+- `attest` in the `action` enum and an optional `evidence` parameter
+  (`[{kind:"document", ref, evidence_date?}]`) passed through unchanged
+  (no path rewriting; refs must already be documents-root relative).
+- For `attest`, `target_fact_ids` must contain exactly the one current fact ID,
+  and value/value_type/unit/valid_from/privacy_class must be copied from
+  `GET /facts/current`.
+- The read-back must show the target ID, the unchanged value and the list of
+  new document refs returned in the draft's `evidence`.
+- The existing single-pending-draft rule and five-minute confirm window apply
+  unchanged.
 
 `POST /facts/end` and `/facts/retract` are action-checked aliases for **draft
 creation**, not bypasses for confirmation. They take the corresponding draft
-payload with `target_fact_ids`. `/facts/drafts` accepts all four actions.
+payload with `target_fact_ids`. `/facts/drafts` accepts all five actions.
 The service returns generic errors without echoing private payloads. Append-only
 lifecycle rows record timestamp, instance actor, IDs, action and prior/new status;
 claim values are immutable except physical purging on forget. These events are
@@ -240,6 +317,19 @@ and confirmation message refs; lifecycle saves enforce the same invariant.
 Only the schema-validated `content_sha256` fields directly inside provenance and
 evidence provenance are exempt from credential heuristics. A similarly named key
 inside an arbitrary structured claim is not an exemption.
+
+`document` refs with a valid relative path shape (rules under *Attest*) use a
+path-aware screen instead of the whole-payload pass. Credential keywords,
+vendor-prefixed tokens (`ghp_`, `sk-`, `github_pat_`, `xox?-`, `AKIA`), hex and
+base32 runs, JWTs and private-key headers are matched against the whole ref as
+before. Only the opaque long-string heuristic runs per name word, split on
+whitespace, `/` and `.`. A word joined by `_`/`-` is exempt only when every piece
+is all digits, all letters, or shorter than 8 characters. Without that
+exemption, dated file names such as `2025-03-14_Example_Passport_Scan.pdf`
+merge with their folders into one 32+ character "opaque" run. A long mixed
+letter+digit piece is still rejected. Refs with an invalid shape, and every
+other field (values, item keys, notes, locators, confirmation refs), keep the
+full screen.
 
 Fact IDs are permanently reserved across live facts, tombstones and lifecycle
 history. A forgotten ID cannot be ingested again even with a different source.

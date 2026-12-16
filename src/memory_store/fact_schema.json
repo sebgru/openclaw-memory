@@ -968,6 +968,34 @@
         }
       ]
     },
+    "DraftEvidence": {
+      "type": "object",
+      "required": [
+        "kind",
+        "ref"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "document"
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "evidence_date": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DateOrDateTime"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
     "CaptureDraft": {
       "type": "object",
       "required": [
@@ -995,7 +1023,8 @@
             "add",
             "replace",
             "end",
-            "retract"
+            "retract",
+            "attest"
           ]
         },
         "subject": {
@@ -1100,6 +1129,14 @@
             "unknown"
           ],
           "default": "day"
+        },
+        "evidence": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "$ref": "#/$defs/DraftEvidence"
+          }
         }
       },
       "allOf": [
@@ -1150,6 +1187,38 @@
                   "type": "null"
                 }
               }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "attest"
+              }
+            },
+            "required": [
+              "action"
+            ]
+          },
+          "then": {
+            "required": [
+              "target_fact_ids",
+              "evidence"
+            ],
+            "properties": {
+              "target_fact_ids": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 1
+              }
+            }
+          },
+          "else": {
+            "not": {
+              "required": [
+                "evidence"
+              ]
             }
           }
         }

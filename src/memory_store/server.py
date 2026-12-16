@@ -170,9 +170,25 @@ if FACTS_ENABLED and os.path.realpath(FACTS_PATH) in {
     )
 }:
     raise ValueError("fact database must be separate from index databases")
+
+
+def _document_index_lookup(index):
+    """``ref -> bool``: is ``ref`` (documents-root relative) a file in ``index``."""
+
+    def indexed(ref):
+        with index._read_connection() as db:
+            row = db.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (ref,)).fetchone()
+        return row is not None
+
+    return indexed
+
+
 fact_store = FactStore(
     FACTS_PATH,
     enabled=FACTS_ENABLED,
+    document_exists=(
+        _document_index_lookup(documents_store) if documents_store is not None else None
+    ),
     recency_days=int(os.getenv("MEMORY_FACTS_RECENCY_DAYS", "60")) if FACTS_ENABLED else 60,
     timezone=os.getenv("MEMORY_FACTS_TIMEZONE", "UTC") if FACTS_ENABLED else "UTC",
 )
