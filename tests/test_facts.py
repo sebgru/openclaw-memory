@@ -1598,6 +1598,10 @@ def _doc(ref):
     return {"kind": "document", "ref": ref, "evidence_date": "2026-01-01"}
 
 
+def _curated(ref):
+    return {"kind": "curated_file", "ref": ref, "evidence_date": "2026-01-01"}
+
+
 def test_fact_authority_sources_filter_and_documents(store, monkeypatch):
     from memory_store import authority
 
@@ -1607,7 +1611,14 @@ def test_fact_authority_sources_filter_and_documents(store, monkeypatch):
         predicate="identity.full_name",
         value="Avery Linden",
         privacy_class="personal",
-        evidence=[_doc("/docs/root/ids/passport.md"), _doc("ids/passport.md")],
+        evidence=[
+            _doc("/docs/root/ids/passport.md"),
+            _doc("ids/passport.md"),
+            _curated("notes/registry.md"),
+            _curated("notes/registry.md"),
+            _curated("/abs/registry.md"),
+            _curated("../outside.md"),
+        ],
     )
     restricted = claim(
         3002,
@@ -1617,7 +1628,7 @@ def test_fact_authority_sources_filter_and_documents(store, monkeypatch):
         value_type="quantity",
         unit="cm",
         privacy_class="restricted",
-        evidence=[_doc("ids/restricted.md")],
+        evidence=[_doc("ids/restricted.md"), _curated("notes/restricted.md")],
     )
     candidate = claim(
         3003,
@@ -1625,6 +1636,7 @@ def test_fact_authority_sources_filter_and_documents(store, monkeypatch):
         value="x",
         privacy_class="health",
         provenance=_doc("ids/candidate.md"),
+        evidence=[_curated("notes/candidate.md")],
     )
     session_only = claim(
         3004, source="owner_stated", evidence=[{**_doc("../escape.md")}, _doc("/abs/x.md")]
@@ -1659,8 +1671,18 @@ def test_fact_authority_sources_filter_and_documents(store, monkeypatch):
     monkeypatch.setenv("DOCUMENTS_ROOT", "/docs/root/")
     sources = server._fact_authority_sources()
     assert sources == [
-        {"subject": "person:owner", "names": ["Avery Linden"], "documents": ["ids/passport.md"]},
-        {"subject": "person:kid", "names": ["Casey Linden"], "documents": ["ids/kid-birth.md"]},
+        {
+            "subject": "person:owner",
+            "names": ["Avery Linden"],
+            "documents": ["ids/passport.md"],
+            "curated": ["notes/registry.md"],
+        },
+        {
+            "subject": "person:kid",
+            "names": ["Casey Linden"],
+            "documents": ["ids/kid-birth.md"],
+            "curated": [],
+        },
     ]
     authority.set_sources_provider(server._fact_authority_sources)
     try:
@@ -1669,6 +1691,12 @@ def test_fact_authority_sources_filter_and_documents(store, monkeypatch):
         assert authority.settings("my passport height", personal)["doc_paths"] == [
             "ids/passport.md"
         ]
+        assert authority.settings("my passport height", personal)["paths"] == [
+            "PROFILE.md",
+            "notes/registry.md",
+            "ids/passport.md",
+        ]
+        assert authority.settings("Casey's birth date", personal)["curated_paths"] == []
         assert authority.settings("Casey's birth date", personal)["doc_paths"] == [
             "ids/kid-birth.md"
         ]
@@ -2047,6 +2075,65 @@ def test_attest_document_index_provider(store):
         store.draft(attest(fact, "Synthetic/a.pdf"))
 
 
+def _curated_ev(*refs):
+    return [{"kind": "curated_file", "ref": ref, "evidence_date": None} for ref in refs]
+
+
+def test_attest_curated_file_evidence(store):
+    fact = confirmed(store)
+    seen = []
+
+    def workspace(ref):
+        seen.append(ref)
+        return ref != "notes/missing.md"
+
+    store.curated_file_exists = workspace
+    store.document_exists = lambda ref: True
+    with pytest.raises(FactError, match="curated_file not in workspace index"):
+        store.draft(attest(fact, evidence=_curated_ev("notes/missing.md")))
+    for ref in ("/abs/notes.md", "../notes.md", "notes//a.md"):
+        with pytest.raises(FactError, match="invalid document ref"):
+            store.draft(attest(fact, evidence=_curated_ev(ref)))
+    # The same path as a document and as a curated file are distinct evidence items.
+    evidence = [*_curated_ev("notes/registry.md", "notes/registry.md"), *_ev("notes/registry.md")]
+    d = store.draft(attest(fact, evidence=evidence))
+    assert [(e["kind"], e["ref"]) for e in d["evidence"]] == [
+        ("curated_file", "notes/registry.md"),
+        ("document", "notes/registry.md"),
+    ]
+    result = store.confirm(d["draft_id"], CONFIRM)
+    attested = result["facts"][0]
+    assert attested["fact_id"] == fact["fact_id"] and attested["value"] == fact["value"]
+    assert {(e["kind"], e["extractor"]) for e in attested["evidence"]} == {
+        ("curated_file", "owner_attest"),
+        ("document", "owner_attest"),
+    }
+    with pytest.raises(FactError, match="already attested"):
+        store.draft(attest(attested, evidence=_curated_ev("notes/registry.md")))
+    assert "notes/missing.md" in seen
+
+    def broken(ref):
+        raise sqlite3.OperationalError("synthetic: index unavailable")
+
+    store.curated_file_exists = broken
+    with pytest.raises(FactError, match="workspace index unavailable"):
+        store.draft(attest(attested, evidence=_curated_ev("notes/other.md")))
+    store.curated_file_exists = None
+    assert store.draft(attest(attested, evidence=_curated_ev("notes/other.md")))["evidence"] == [
+        {"kind": "curated_file", "ref": "notes/other.md", "evidence_date": None}
+    ]
+
+
+def test_attest_curated_ref_screen(store):
+    fact = confirmed(store)
+    # A dated curated path passes the path-aware screen; secrets in it do not.
+    dated = "notes/2025-03-14_Synthetic_Registry_Example_Notes.md"
+    assert store.draft(attest(fact, evidence=_curated_ev(dated)))["evidence"][0]["ref"] == dated
+    store._drafts.clear()
+    with pytest.raises(FactError, match="credential-like"):
+        store.draft(attest(fact, evidence=_curated_ev("notes/ghp_FAKEONLYsynthetic.md")))
+
+
 def test_server_document_index_lookup(tmp_path):
     from memory_store.sqlite_store import SQLiteStore
 
@@ -2104,5 +2191,5 @@ def test_api_attest_confirm_feeds_authority_sources(api, store, monkeypatch):
         authority.set_sources_provider(server._fact_authority_sources)
     monkeypatch.setenv("DOCUMENTS_ROOT", "/docs/root")
     assert server._fact_authority_sources() == [
-        {"subject": "person:owner", "names": ["Avery Linden"], "documents": [DATED]}
+        {"subject": "person:owner", "names": ["Avery Linden"], "documents": [DATED], "curated": []}
     ]

@@ -977,7 +977,10 @@
       "additionalProperties": false,
       "properties": {
         "kind": {
-          "const": "document"
+          "enum": [
+            "document",
+            "curated_file"
+          ]
         },
         "ref": {
           "type": "string",

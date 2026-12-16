@@ -30,7 +30,12 @@ def env():
 
 
 SOURCES = [
-    {"subject": "person:owner", "names": ["Avery Linden"], "documents": ["docs/id-card.md"]},
+    {
+        "subject": "person:owner",
+        "names": ["Avery Linden"],
+        "documents": ["docs/id-card.md"],
+        "curated": ["notes/registry.md", "PROFILE.md"],
+    },
     {"subject": "person:alex", "names": ["Alex Linden"], "documents": ["docs/alex-birth.md"]},
 ]
 
@@ -48,11 +53,13 @@ def test_settings_off_by_default(env):
     assert authority.settings("my date of birth", PERSONAL) is None
 
 
-def test_settings_merge_paths_and_defaults(env):
-    env.update(AUTHORITY_PRIOR="1", AUTHORITY_PRIOR_PATHS=" facts/owner.md, PROFILE.md ,")
+def test_settings_defaults_and_no_path_configuration(env):
+    # Removed variable: extra authoritative paths can no longer come from config.
+    env.update(AUTHORITY_PRIOR="1", AUTHORITY_PRIOR_PATHS="facts/owner.md")
     s = authority.settings("what is my date of birth", PERSONAL)
     assert s == {
-        "paths": ["PROFILE.md", "NOTES.md", "facts/owner.md"],
+        "paths": ["PROFILE.md", "NOTES.md"],
+        "curated_paths": [],
         "doc_paths": [],
         "rank": 1,
         "max": 1,
@@ -99,12 +106,35 @@ def test_doc_paths_come_from_facts_for_the_targeted_person(env, facts):
         assert "docs/id-card.md" not in s["paths"]
 
 
+def test_curated_paths_come_from_facts_for_the_targeted_person(env, facts):
+    env["AUTHORITY_PRIOR"] = "1"
+    with patch.object(crosslingual, "personal_names", return_value=frozenset({"alex"})):
+        mine = authority.settings("where is my place of birth", PERSONAL)
+        named = authority.settings("my question about alex's birthday", PERSONAL)
+        family = authority.settings("my wife's place of birth", PERSONAL)
+        assert authority.curated_paths("my place of birth") == ["notes/registry.md", "PROFILE.md"]
+    # Generic files first, then fact-derived curated files (deduplicated), then documents.
+    assert mine["paths"] == ["PROFILE.md", "NOTES.md", "notes/registry.md", "docs/id-card.md"]
+    assert mine["curated_paths"] == ["notes/registry.md", "PROFILE.md"]
+    assert named["curated_paths"] == []
+    assert named["paths"] == ["PROFILE.md", "NOTES.md", "docs/alex-birth.md"]
+    assert family["curated_paths"] == []
+    assert "notes/registry.md" not in family["paths"]
+
+
 def test_sources_cache_ttl_invalidate_and_failure(env):
     calls = []
 
     def provider():
         calls.append(1)
-        return [{"subject": "person:owner", "names": [], "documents": ["a.md", "a.md"]}]
+        return [
+            {
+                "subject": "person:owner",
+                "names": [],
+                "documents": ["a.md", "a.md"],
+                "curated": ["c.md", "c.md"],
+            }
+        ]
 
     try:
         authority.set_sources_provider(None)
@@ -113,7 +143,9 @@ def test_sources_cache_ttl_invalidate_and_failure(env):
         with patch.object(authority.time, "monotonic", return_value=1000.0):
             first = authority.sources()
             authority.sources()
-        assert first == [{"subject": "person:owner", "names": [], "documents": ["a.md"]}]
+        assert first == [
+            {"subject": "person:owner", "names": [], "documents": ["a.md"], "curated": ["c.md"]}
+        ]
         assert len(calls) == 1
         with patch.object(authority.time, "monotonic", return_value=1000.0 + authority._TTL):
             authority.sources()
@@ -128,6 +160,7 @@ def test_sources_cache_ttl_invalidate_and_failure(env):
         authority.set_sources_provider(fail)
         assert authority.sources() == []
         assert authority.document_paths("my passport") == []
+        assert authority.curated_paths("my passport") == []
     finally:
         authority.set_sources_provider(server._fact_authority_sources)
 
@@ -267,7 +300,13 @@ def test_unified_search_pool_lift_and_doc_injection():
         results, state, _ = _unified(env, nimble=nimble)
     finally:
         authority.set_sources_provider(server._fact_authority_sources)
-    assert state["authority"] == {"paths": 4, "doc_paths": 1, "rank": 1, "max": 2}
+    assert state["authority"] == {
+        "paths": 4,
+        "curated_paths": 0,
+        "doc_paths": 1,
+        "rank": 1,
+        "max": 2,
+    }
     assert secret.casefold() not in repr((results, state)).casefold()
     # Rerank window is 3 and at most half of it is pulled in: USER.md enters at its tail.
     assert sent["paths"][:3] == ["n0.md", "n1.md", "USER.md"]

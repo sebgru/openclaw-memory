@@ -1,8 +1,8 @@
 """Authoritative-source prior for personal-fact queries (opt-in, ``AUTHORITY_PRIOR``).
 
-For a query that asks about the owner or family, the configured authoritative
-files (the personal-fact files plus ``AUTHORITY_PRIOR_PATHS``) are the sources
-that count. The prior works in two bounded steps around the fused Nimble rerank:
+For a query that asks about the owner or family, the authoritative files are
+the sources that count: the generic personal-fact files (``PERSONAL_FACT_PATHS``)
+plus curated files and documents derived from the fact store. The prior works in two bounded steps around the fused Nimble rerank:
 
 1. ``into_rerank_pool``: the best row of each authoritative file that sits
    below the rerank window is moved to the window's tail, so Nimble scores it
@@ -11,15 +11,16 @@ that count. The prior works in two bounded steps around the fused Nimble rerank:
    (one per file, in reranked order) move up to ``AUTHORITY_PRIOR_RANK``.
    Rows already at or above that rank stay where they are.
 
-Authoritative documents come from the fact store, never from configuration: the
-``document`` provenance and evidence refs of current, owner-confirmed,
-non-restricted facts of one person (see :func:`set_sources_provider`). The refs
-are ranking hints only; names are used only to match the query, and no fact value
+Person-specific authoritative files come from the fact store, never from
+configuration: the ``curated_file`` (workspace-relative) and ``document``
+(documents-root-relative) provenance and evidence refs of current,
+owner-confirmed, non-restricted facts of one person (see
+:func:`set_sources_provider`). The refs are ranking hints only; names are used only to match the query, and no fact value
 is surfaced. A query that names exactly one linked person (owner, spouse or
 child, by a name token no other linked person shares; the owner only without a
-family word) uses that person's documents. A first-person query without a family
+family word) uses that person's files. A first-person query without a family
 word or name (``my place of birth``) uses the owner's. Anything else uses none,
-so a question about a family member never lifts the owner's documents. A
+so a question about a family member never lifts the owner's files. A
 document missing from the documents lane is fetched by one path-restricted
 lexical pass as a below-floor candidate.
 
@@ -43,10 +44,6 @@ def _flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in _TRUE
 
 
-def _paths(name: str) -> list[str]:
-    return [p.strip() for p in os.getenv(name, "").split(",") if p.strip()]
-
-
 def _int(name: str, default: int) -> int:
     try:
         return max(1, int(os.getenv(name, str(default))))
@@ -58,7 +55,8 @@ def enabled() -> bool:
     return _flag("AUTHORITY_PRIOR")
 
 
-# Fact-derived sources: [{"subject": str, "names": [str], "documents": [str]}].
+# Fact-derived sources:
+# [{"subject": str, "names": [str], "documents": [str], "curated": [str]}].
 SourcesProvider = Callable[[], list[dict]]
 _TTL = 300.0
 _provider: SourcesProvider | None = None
@@ -68,7 +66,7 @@ _lock = threading.Lock()
 
 
 def set_sources_provider(provider: SourcesProvider | None) -> None:
-    """Inject the fact-store source of authoritative documents and reset the cache."""
+    """Inject the fact-store source of authoritative files and reset the cache."""
     global _provider
     with _lock:
         _provider = provider
@@ -96,6 +94,7 @@ def sources() -> list[dict]:
                         "subject": str(item["subject"]),
                         "names": [str(name) for name in item.get("names", [])],
                         "documents": list(dict.fromkeys(str(d) for d in item["documents"])),
+                        "curated": list(dict.fromkeys(str(c) for c in item.get("curated", []))),
                     }
                     for item in _provider()
                 ]
@@ -132,27 +131,34 @@ def target_subject(query: str, sources_: list[dict]) -> str | None:
     return "person:owner" if crosslingual.owner_targeted(query) else None
 
 
-def document_paths(query: str) -> list[str]:
-    """Authoritative documents of the person the query is about (fact-derived)."""
+def _targeted(query: str) -> dict:
     sources_ = sources()
     subject = target_subject(query, sources_)
-    for item in sources_:
-        if item["subject"] == subject:
-            return list(item["documents"])
-    return []
+    return next((item for item in sources_ if item["subject"] == subject), {})
+
+
+def document_paths(query: str) -> list[str]:
+    """Authoritative documents of the person the query is about (fact-derived)."""
+    return list(_targeted(query).get("documents", []))
+
+
+def curated_paths(query: str) -> list[str]:
+    """Curated workspace files of the person the query is about (fact-derived)."""
+    return list(_targeted(query).get("curated", []))
 
 
 def settings(query: str, personal: dict | None) -> dict | None:
     """Authority settings for a detected personal query, or ``None`` when inactive."""
     if not enabled() or personal is None:
         return None
-    paths = list(dict.fromkeys(personal["paths"] + _paths("AUTHORITY_PRIOR_PATHS")))
-    docs = document_paths(query)
-    paths += [p for p in docs if p not in paths]
+    target = _targeted(query)
+    docs = list(target.get("documents", []))
+    paths = list(dict.fromkeys([*personal["paths"], *target.get("curated", []), *docs]))
     if not paths:
         return None
     return {
         "paths": paths,
+        "curated_paths": list(target.get("curated", [])),
         "doc_paths": docs,
         "rank": _int("AUTHORITY_PRIOR_RANK", 1),
         "max": _int("AUTHORITY_PRIOR_MAX", 1),

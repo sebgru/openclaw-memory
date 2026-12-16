@@ -173,7 +173,7 @@ if FACTS_ENABLED and os.path.realpath(FACTS_PATH) in {
 
 
 def _document_index_lookup(index):
-    """``ref -> bool``: is ``ref`` (documents-root relative) a file in ``index``."""
+    """``ref -> bool``: is ``ref`` (root relative) a file in ``index``."""
 
     def indexed(ref):
         with index._read_connection() as db:
@@ -189,6 +189,7 @@ fact_store = FactStore(
     document_exists=(
         _document_index_lookup(documents_store) if documents_store is not None else None
     ),
+    curated_file_exists=_document_index_lookup(store),
     recency_days=int(os.getenv("MEMORY_FACTS_RECENCY_DAYS", "60")) if FACTS_ENABLED else 60,
     timezone=os.getenv("MEMORY_FACTS_TIMEZONE", "UTC") if FACTS_ENABLED else "UTC",
 )
@@ -266,13 +267,29 @@ def _document_ref(provenance):
     return ref
 
 
+def _curated_file_ref(provenance):
+    """Workspace-relative path of a ``curated_file`` provenance ref, or ``None``.
+
+    The ref must already be a strict relative POSIX path (``facts.document_ref``
+    shape); anything else is ignored, never rewritten.
+    """
+    from .facts import FactError, document_ref
+
+    if not isinstance(provenance, dict) or provenance.get("kind") != "curated_file":
+        return None
+    try:
+        return document_ref(provenance.get("ref"))
+    except FactError:
+        return None
+
+
 def _fact_authority_sources():
-    """Per linked person: names and document refs of current owner-confirmed facts.
+    """Per linked person: names, curated-file and document refs of current facts.
 
     Only ``owner_stated`` facts with status ``current`` count, and ``restricted``
-    facts (explicit-request-only) are skipped. The caller receives document refs
-    as ranking hints plus names for subject matching; no other fact value leaves
-    here. Read-only.
+    facts (explicit-request-only) are skipped. The caller receives curated-file
+    and document refs as ranking hints plus names for subject matching; no other
+    fact value leaves here. Read-only.
     """
     from .facts import REGISTRY
 
@@ -281,7 +298,7 @@ def _fact_authority_sources():
         return []
     sources = []
     for subject in _linked_subjects(store):
-        names, documents = [], []
+        names, documents, curated = [], [], []
         for predicate, key in _fact_slots(store, subject):
             if predicate not in REGISTRY:
                 continue
@@ -294,7 +311,12 @@ def _fact_authority_sources():
                 ref = _document_ref(provenance)
                 if ref and ref not in documents:
                     documents.append(ref)
-        sources.append({"subject": subject, "names": names, "documents": documents})
+                ref = _curated_file_ref(provenance)
+                if ref and ref not in curated:
+                    curated.append(ref)
+        sources.append(
+            {"subject": subject, "names": names, "documents": documents, "curated": curated}
+        )
     return sources
 
 
@@ -950,6 +972,7 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
     if authority_settings:
         _search_state.personal_fact["authority"] = {
             "paths": len(authority_settings["paths"]),
+            "curated_paths": len(authority_settings["curated_paths"]),
             "doc_paths": len(authority_settings["doc_paths"]),
             "rank": authority_settings["rank"],
             "max": authority_settings["max"],
