@@ -1592,3 +1592,120 @@ def test_personal_names_enumerate_family_set_keys(store, monkeypatch):
         "Casey Linden",
         "Drew Linden",
     }
+
+
+def _doc(ref):
+    return {"kind": "document", "ref": ref, "evidence_date": "2026-01-01"}
+
+
+def test_fact_authority_sources_filter_and_documents(store, monkeypatch):
+    from memory_store import authority
+
+    owner_name = claim(
+        3001,
+        source="owner_stated",
+        predicate="identity.full_name",
+        value="Avery Linden",
+        privacy_class="personal",
+        evidence=[_doc("/docs/root/ids/passport.md"), _doc("ids/passport.md")],
+    )
+    restricted = claim(
+        3002,
+        source="owner_stated",
+        predicate="body.height",
+        value=170,
+        value_type="quantity",
+        unit="cm",
+        privacy_class="restricted",
+        evidence=[_doc("ids/restricted.md")],
+    )
+    candidate = claim(
+        3003,
+        predicate="identity.sex",
+        value="x",
+        privacy_class="health",
+        provenance=_doc("ids/candidate.md"),
+    )
+    session_only = claim(
+        3004, source="owner_stated", evidence=[{**_doc("../escape.md")}, _doc("/abs/x.md")]
+    )
+    link = claim(
+        3005,
+        source="owner_stated",
+        predicate="family.child",
+        item_key="person:kid",
+        value="person:kid",
+        value_type="entity_ref",
+        privacy_class="family",
+    )
+    kid_name = claim(
+        3006,
+        source="owner_stated",
+        subject="person:kid",
+        predicate="identity.full_name",
+        value="Casey Linden",
+        privacy_class="personal",
+        provenance=_doc("ids/kid-birth.md"),
+    )
+    with store._db() as db:
+        for fact in (owner_name, restricted, candidate, session_only, link, kid_name):
+            store._save(db, fact, "add", None)
+        # A stored slot whose predicate left the registry is skipped, not fatal.
+        db.execute(
+            "INSERT INTO facts VALUES(?,?,?,?,?)",
+            ("f_legacy", "person:owner", "legacy.gone", None, "{}"),
+        )
+    monkeypatch.setattr(server, "fact_store", store)
+    monkeypatch.setenv("DOCUMENTS_ROOT", "/docs/root/")
+    sources = server._fact_authority_sources()
+    assert sources == [
+        {"subject": "person:owner", "names": ["Avery Linden"], "documents": ["ids/passport.md"]},
+        {"subject": "person:kid", "names": ["Casey Linden"], "documents": ["ids/kid-birth.md"]},
+    ]
+    authority.set_sources_provider(server._fact_authority_sources)
+    try:
+        monkeypatch.setenv("AUTHORITY_PRIOR", "1")
+        personal = {"paths": ["PROFILE.md"], "rank": 3}
+        assert authority.settings("my passport height", personal)["doc_paths"] == [
+            "ids/passport.md"
+        ]
+        assert authority.settings("Casey's birth date", personal)["doc_paths"] == [
+            "ids/kid-birth.md"
+        ]
+        assert authority.settings("my son's birth date", personal)["doc_paths"] == []
+        assert authority.settings("Avery's son birth date", personal)["doc_paths"] == []
+        assert authority.settings("Linden birth dates", personal)["doc_paths"] == []
+    finally:
+        authority.set_sources_provider(server._fact_authority_sources)
+
+
+def test_fact_authority_sources_disabled_or_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "fact_store", FactStore(tmp_path / "absent.sqlite"))
+    assert server._fact_authority_sources() == []
+    monkeypatch.setattr(server, "fact_store", FactStore(tmp_path / "absent.sqlite", enabled=True))
+    assert server._fact_authority_sources() == []
+
+
+def test_api_confirm_invalidates_authority_cache(api):
+    from memory_store import authority
+
+    calls = []
+
+    def provider():
+        calls.append(1)
+        return []
+
+    authority.set_sources_provider(provider)
+    try:
+        authority.sources()
+        authority.sources()
+        assert len(calls) == 1
+        d = api("POST", "/facts/drafts", draft())[1]
+        assert (
+            api("POST", "/facts/confirm", {"draft_id": d["draft_id"], "confirmation": CONFIRM})[0]
+            == 200
+        )
+        authority.sources()
+        assert len(calls) == 2
+    finally:
+        authority.set_sources_provider(server._fact_authority_sources)
