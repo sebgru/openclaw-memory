@@ -1,4 +1,4 @@
-"""Authoritative-source prior (AUTHORITY_PRIOR, synthetic fixtures only)."""
+"""Authoritative-source prior (AUTHORITY_PRIOR; synthetic fixtures and fact sources only)."""
 
 import os
 import sys
@@ -27,6 +27,20 @@ def paths(rows):
 def env():
     with patch.dict(os.environ, CLEAN_ENV, clear=True):
         yield os.environ
+
+
+SOURCES = [
+    {"subject": "person:owner", "names": ["Avery Linden"], "documents": ["docs/id-card.md"]},
+    {"subject": "person:alex", "names": ["Alex Linden"], "documents": ["docs/alex-birth.md"]},
+]
+
+
+@pytest.fixture
+def facts():
+    """Synthetic fact-derived sources; restores the server's provider afterwards."""
+    authority.set_sources_provider(lambda: SOURCES)
+    yield
+    authority.set_sources_provider(server._fact_authority_sources)
 
 
 def test_settings_off_by_default(env):
@@ -65,18 +79,57 @@ def test_settings_none_without_paths(env):
     assert authority.settings("q", {"paths": [], "rank": 3}) is None
 
 
-def test_doc_paths_only_for_owner_targeted_queries(env):
-    env.update(AUTHORITY_PRIOR="1", AUTHORITY_DOC_PATHS="docs/id-card.md")
+def test_doc_paths_come_from_facts_for_the_targeted_person(env, facts):
+    env["AUTHORITY_PRIOR"] = "1"
     with patch.object(crosslingual, "personal_names", return_value=frozenset({"alex"})):
         mine = authority.settings("where is my place of birth", PERSONAL)
         family = authority.settings("my wife's place of birth", PERSONAL)
-        named = authority.settings("my question about alex birthday", PERSONAL)
+        named = authority.settings("my question about alex's birthday", PERSONAL)
+        owner = authority.settings("Avery date of birth", PERSONAL)
+        owner_family = authority.settings("Avery's wife date of birth", PERSONAL)
+        shared = authority.settings("Linden birthdays", PERSONAL)
+        both = authority.settings("Avery and Alex birthdays", PERSONAL)
         plain = authority.settings("place of birth", PERSONAL)
-    assert mine["doc_paths"] == ["docs/id-card.md"]
+    assert mine["doc_paths"] == owner["doc_paths"] == ["docs/id-card.md"]
     assert "docs/id-card.md" in mine["paths"]
-    for s in (family, named, plain):
+    assert named["doc_paths"] == ["docs/alex-birth.md"]
+    assert "docs/id-card.md" not in named["paths"]
+    for s in (family, owner_family, shared, both, plain):
         assert s["doc_paths"] == []
         assert "docs/id-card.md" not in s["paths"]
+
+
+def test_sources_cache_ttl_invalidate_and_failure(env):
+    calls = []
+
+    def provider():
+        calls.append(1)
+        return [{"subject": "person:owner", "names": [], "documents": ["a.md", "a.md"]}]
+
+    try:
+        authority.set_sources_provider(None)
+        assert authority.sources() == []
+        authority.set_sources_provider(provider)
+        with patch.object(authority.time, "monotonic", return_value=1000.0):
+            first = authority.sources()
+            authority.sources()
+        assert first == [{"subject": "person:owner", "names": [], "documents": ["a.md"]}]
+        assert len(calls) == 1
+        with patch.object(authority.time, "monotonic", return_value=1000.0 + authority._TTL):
+            authority.sources()
+        assert len(calls) == 2
+        authority.invalidate()
+        authority.sources()
+        assert len(calls) == 3
+
+        def fail():
+            raise RuntimeError("fact store unavailable")
+
+        authority.set_sources_provider(fail)
+        assert authority.sources() == []
+        assert authority.document_paths("my passport") == []
+    finally:
+        authority.set_sources_provider(server._fact_authority_sources)
 
 
 def test_owner_targeted_handles_possessives_and_german(env):
@@ -194,12 +247,15 @@ def test_unified_search_flag_off_is_unchanged():
 
 
 def test_unified_search_pool_lift_and_doc_injection():
+    secret = "Synthetic Secret Value"
+    authority.set_sources_provider(
+        lambda: [{"subject": "person:owner", "names": [secret], "documents": ["docs/id.md"]}]
+    )
     env = {
         "NIMBLE_RERANK_STAGE": "fused",
         "PERSONAL_FACT_RANK": "5",
         "AUTHORITY_PRIOR": "1",
         "AUTHORITY_PRIOR_MAX": "2",
-        "AUTHORITY_DOC_PATHS": "docs/id.md",
     }
     sent = {}
 
@@ -207,8 +263,12 @@ def test_unified_search_pool_lift_and_doc_injection():
         sent["paths"] = paths(rows)
         return rows
 
-    results, state, _ = _unified(env, nimble=nimble)
+    try:
+        results, state, _ = _unified(env, nimble=nimble)
+    finally:
+        authority.set_sources_provider(server._fact_authority_sources)
     assert state["authority"] == {"paths": 4, "doc_paths": 1, "rank": 1, "max": 2}
+    assert secret.casefold() not in repr((results, state)).casefold()
     # Rerank window is 3 and at most half of it is pulled in: USER.md enters at its tail.
     assert sent["paths"][:3] == ["n0.md", "n1.md", "USER.md"]
     assert results[0]["fusion_debug"]["authority_pool_from"] == 5

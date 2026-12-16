@@ -178,44 +178,112 @@ fact_store = FactStore(
 )
 
 
-def _personal_fact_names():
-    """Resolve owner and current family names without modifying the fact store."""
+def _current_fact(store, subject, predicate, item_key=None, exclude_restricted=False):
+    """The resolved current fact of one slot, or ``None`` (read-only).
+
+    ``exclude_restricted`` drops facts whose own or derived privacy is ``restricted``.
+    """
+    result = store.read(subject, predicate, item_key=item_key)
+    fact = result.get("current")
+    if (
+        result["state"] in {"resolved", "resolved_stale"}
+        and fact
+        and fact["status"] == "current"
+        and not (
+            exclude_restricted
+            and "restricted" in {fact["privacy_class"], result.get("derived_privacy_class")}
+        )
+    ):
+        return fact
+    return None
+
+
+def _fact_slots(store, subject, predicates=None):
+    """Distinct ``(predicate, item_key)`` slots stored for ``subject`` (read-only)."""
     from pathlib import Path
 
+    query = "SELECT DISTINCT predicate, item_key FROM facts WHERE subject=?"
+    args: tuple = (subject,)
+    if predicates:
+        query += f" AND predicate IN ({','.join('?' * len(predicates))}) AND item_key IS NOT NULL"
+        args += tuple(predicates)
+    db = sqlite3.connect(Path(store.path).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        return db.execute(query, args).fetchall()
+    finally:
+        db.close()
+
+
+def _linked_subjects(store):
+    """``person:owner`` plus current spouse/child entity links (read-only)."""
+    subjects = ["person:owner"]
+    for predicate, key in _fact_slots(store, "person:owner", ("family.spouse", "family.child")):
+        fact = _current_fact(store, "person:owner", predicate, key)
+        if fact and fact["value_type"] == "entity_ref" and isinstance(fact["value"], str):
+            subjects.append(fact["value"])
+    return list(dict.fromkeys(subjects))
+
+
+def _personal_fact_names():
+    """Resolve owner and current family names without modifying the fact store."""
     store = fact_store
     if not store.enabled or not os.path.exists(store.path):
         return []
-    subjects = {"person:owner"}
-    with sqlite3.connect(Path(store.path).resolve().as_uri() + "?mode=ro", uri=True) as db:
-        slots = db.execute(
-            "SELECT DISTINCT predicate, item_key FROM facts WHERE subject=? "
-            "AND predicate IN (?, ?) AND item_key IS NOT NULL",
-            ("person:owner", "family.spouse", "family.child"),
-        ).fetchall()
-    for predicate, key in slots:
-        result = store.read("person:owner", predicate, item_key=key)
-        fact = result.get("current")
-        if (
-            result["state"] in {"resolved", "resolved_stale"}
-            and fact
-            and fact["status"] == "current"
-        ):
-            if fact["value_type"] == "entity_ref" and isinstance(fact["value"], str):
-                subjects.add(fact["value"])
     names = []
-    for subject in subjects:
-        result = store.read(subject, "identity.full_name")
-        fact = result.get("current")
-        if (
-            result["state"] in {"resolved", "resolved_stale"}
-            and fact
-            and fact["status"] == "current"
-        ):
+    for subject in _linked_subjects(store):
+        fact = _current_fact(store, subject, "identity.full_name")
+        if fact:
             names.append(fact["value"])
     return names
 
 
+def _document_ref(provenance):
+    """Documents-lane path of a ``document`` provenance ref, or ``None``."""
+    if not isinstance(provenance, dict) or provenance.get("kind") != "document":
+        return None
+    ref = str(provenance.get("ref", "")).strip()
+    root = os.getenv("DOCUMENTS_ROOT", "").rstrip("/")
+    if root and ref.startswith(root + "/"):
+        ref = ref[len(root) + 1 :]
+    if not ref or ref.startswith("/") or ".." in ref.split("/"):
+        return None
+    return ref
+
+
+def _fact_authority_sources():
+    """Per linked person: names and document refs of current owner-confirmed facts.
+
+    Only ``owner_stated`` facts with status ``current`` count, and ``restricted``
+    facts (explicit-request-only) are skipped. The caller receives document refs
+    as ranking hints plus names for subject matching; no other fact value leaves
+    here. Read-only.
+    """
+    from .facts import REGISTRY
+
+    store = fact_store
+    if not store.enabled or not os.path.exists(store.path):
+        return []
+    sources = []
+    for subject in _linked_subjects(store):
+        names, documents = [], []
+        for predicate, key in _fact_slots(store, subject):
+            if predicate not in REGISTRY:
+                continue
+            fact = _current_fact(store, subject, predicate, key, exclude_restricted=True)
+            if not fact or fact["source_class"] != "owner_stated":
+                continue
+            if predicate == "identity.full_name" and isinstance(fact["value"], str):
+                names.append(fact["value"])
+            for provenance in [fact.get("provenance"), *fact.get("evidence", [])]:
+                ref = _document_ref(provenance)
+                if ref and ref not in documents:
+                    documents.append(ref)
+        sources.append({"subject": subject, "names": names, "documents": documents})
+    return sources
+
+
 crosslingual.set_personal_names_provider(_personal_fact_names)
+authority.set_sources_provider(_fact_authority_sources)
 if FACTS_ENABLED and not FACTS_TOKEN:
     logger.warning("facts enabled without a token; all fact endpoints fail closed")
 
@@ -1152,6 +1220,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(payload["draft_id"], str):
                     raise FactError("invalid draft id")
                 result = fact_store.confirm(payload["draft_id"], payload["confirmation"])
+                authority.invalidate()
             else:
                 expected = {"/facts/end": "end", "/facts/retract": "retract"}.get(self.path)
                 if expected and payload.get("action") != expected:
