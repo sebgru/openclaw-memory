@@ -1709,3 +1709,400 @@ def test_api_confirm_invalidates_authority_cache(api):
         assert len(calls) == 2
     finally:
         authority.set_sources_provider(server._fact_authority_sources)
+
+
+# --- attest: document evidence on the current owner fact -----------------------------
+
+DATED = "Identity/Passports/2025-03-14_Synthetic_Passport_Scan_Example.pdf"
+
+
+def _ev(*refs, date="2025-03-14"):
+    return [{"kind": "document", "ref": ref, "evidence_date": date} for ref in refs]
+
+
+def attest(fact, *refs, **kw):
+    payload = draft(action="attest", target_fact_ids=[fact["fact_id"]], evidence=_ev(*refs))
+    payload.update(kw)
+    return payload
+
+
+def lifecycle(store):
+    db = sqlite3.connect(store.path)
+    try:
+        return db.execute(
+            "SELECT fact_id, action, prior_status, new_status FROM lifecycle ORDER BY seq"
+        ).fetchall()
+    finally:
+        db.close()
+
+
+def test_attest_dated_ref_was_flagged_by_bulk_screen_but_passes_ref_screen():
+    from memory_store.facts import screen, screen_document_ref
+
+    with pytest.raises(FactError, match="credential-like"):
+        screen({"ref": DATED})
+    screen_document_ref(DATED)
+
+
+def test_attest_appends_evidence_without_changing_claim(store):
+    fact = confirmed(store)
+    d = store.draft(attest(fact, DATED, "Synthetic/b.pdf", DATED))
+    validate("CaptureDraft", d)
+    assert d["action"] == "attest" and d["target_fact_ids"] == [fact["fact_id"]]
+    assert [e["ref"] for e in d["evidence"]] == [DATED, "Synthetic/b.pdf"]
+    result = store.confirm(d["draft_id"], dict(CONFIRM, session_ref="session:synthetic#yes2"))
+    assert result["action"] == "attest" and result["target_fact_ids"] == [fact["fact_id"]]
+    updated = result["facts"][0]
+    assert {k: v for k, v in updated.items() if k != "evidence"} == fact
+    assert updated["evidence"] == [
+        {"kind": "document", "ref": ref, "evidence_date": "2025-03-14", "extractor": "owner_attest"}
+        for ref in (DATED, "Synthetic/b.pdf")
+    ]
+    assert store.read("person:owner", "employment.employer")["current"] == updated
+    assert lifecycle(store)[-1] == (fact["fact_id"], "attest", "current", "current")
+    # A second attest appends only unseen refs; repeating known refs is refused.
+    again = store.draft(attest(fact, "Synthetic/b.pdf", "Synthetic/c.pdf"))
+    assert [e["ref"] for e in again["evidence"]] == ["Synthetic/c.pdf"]
+    store.confirm(again["draft_id"], CONFIRM)
+    with pytest.raises(FactError, match="already attested"):
+        store.draft(attest(fact, DATED, "Synthetic/c.pdf"))
+    final = store.read("person:owner", "employment.employer")["current"]
+    assert [e["ref"] for e in final["evidence"]] == [DATED, "Synthetic/b.pdf", "Synthetic/c.pdf"]
+
+
+def test_attest_static_dob_and_document_provenance_dedup(store):
+    dob = confirmed(
+        store,
+        predicate="identity.date_of_birth",
+        value="1990-01-01",
+        value_type="date",
+        privacy_class="identity",
+    )
+    readback = dict(
+        predicate="identity.date_of_birth",
+        value="1990-01-01",
+        value_type="date",
+        privacy_class="identity",
+    )
+    d = store.draft(attest(dob, evidence=_ev("Synthetic/birth.pdf", date=None), **readback))
+    assert store.confirm(d["draft_id"], CONFIRM)["facts"][0]["fact_id"] == dob["fact_id"]
+    # A ref already present as primary document provenance counts as attested.
+    doc = claim(9, source="owner_stated", provenance=_doc("Synthetic/primary.pdf"))
+    with store._db() as db:
+        store._save(db, doc, "add")
+    with pytest.raises(FactError, match="already attested"):
+        store.draft(attest(doc, "Synthetic/primary.pdf"))
+
+
+def test_attest_evidence_limit(store):
+    fact = confirmed(store)
+    d = store.draft(attest(fact, *(f"Synthetic/{n}.pdf" for n in range(19))))
+    store.confirm(d["draft_id"], CONFIRM)
+    with pytest.raises(FactError, match="evidence limit"):
+        store.draft(attest(fact, "Synthetic/x.pdf", "Synthetic/y.pdf"))
+    last = store.draft(attest(fact, "Synthetic/19.pdf", "Synthetic/0.pdf"))
+    assert len(store.confirm(last["draft_id"], CONFIRM)["facts"][0]["evidence"]) == 20
+    with pytest.raises(FactError):
+        store.draft(attest(fact, *(f"Synthetic/n{n}.pdf" for n in range(21))))
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "/abs/Synthetic.pdf",
+        "~/Synthetic.pdf",
+        "../Synthetic.pdf",
+        "a/../Synthetic.pdf",
+        "./Synthetic.pdf",
+        "a/./Synthetic.pdf",
+        "a//Synthetic.pdf",
+        "a/",
+        "a\\Synthetic.pdf",
+        "C:/Synthetic.pdf",
+        "https://example.invalid/Synthetic.pdf",
+        " Synthetic.pdf",
+        "a/ Synthetic.pdf",
+        "a\u200bSynthetic.pdf",
+        "a\nSynthetic.pdf",
+        "x" * 513,
+    ],
+)
+def test_attest_rejects_non_relative_or_unsafe_refs(store, ref):
+    fact = confirmed(store)
+    with pytest.raises(FactError):
+        store.draft(attest(fact, ref))
+    assert store._drafts == {}
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "Scans/ghp_FAKEONLYsyntheticTOKEN123.pdf",
+        "Scans/sk-FAKEONLYsynthetic.pdf",
+        "Scans/github_pat_FAKEONLY.pdf",
+        "Scans/eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.c2lnbmF0dXJl",
+        "Scans/Ab3dEf5hIj7lMn9pQr1tUv3wXy5zAb7cDe9fGh.pdf",
+        "Scans/Ab3dEf5hIj7l-Mn9pQr1tUv3w_Xy5zAb7cDe9fGh.pdf",
+        "Scans/2025-01-01_Ab3dEf5hIj7lMn9pQr1tUv3w.pdf",
+        "Scans/" + "a1" * 20 + ".pdf",
+        "Scans/JBSWY3DPEHPK3PXP.pdf",
+        "Scans/password-list.pdf",
+        "Scans/my api key.pdf",
+        "Scans/recovery code.pdf",
+        "Scans/-----BEGIN RSA PRIVATE KEY-----.pdf",
+    ],
+)
+def test_attest_ref_secrets_still_rejected(store, ref):
+    fact = confirmed(store)
+    before = Path(store.path).read_bytes()
+    with pytest.raises(FactError, match="credential-like"):
+        store.draft(attest(fact, ref))
+    assert store._drafts == {} and Path(store.path).read_bytes() == before
+
+
+def test_attest_other_fields_keep_full_screen(store):
+    fact = confirmed(store)
+    # The same dated path outside a document ref is still treated as opaque.
+    for payload in (
+        attest(fact, "Synthetic/a.pdf", value=DATED),
+        attest(fact, "Synthetic/a.pdf", value="Ab3dEf5hIj7lMn9pQr1tUv3wXy5zAb7cDe9fGh"),
+        attest(fact, "Synthetic/a.pdf", item_key="sk-FAKEONLYsynthetic"),
+        attest(fact, evidence=[{**_ev("Synthetic/a.pdf")[0], "excerpt": "x"}]),
+        attest(fact, evidence=[{**_ev("Synthetic/a.pdf")[0], "note": "password"}]),
+    ):
+        with pytest.raises(FactError, match="credential-like|excerpts"):
+            store.draft(payload)
+    assert store._drafts == {}
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"evidence": []},
+        {"evidence": None},
+        {"target_fact_ids": None},
+        {"target_fact_ids": ["f_00000001", "f_00000002"]},
+        {"evidence": [{"kind": "session", "ref": "Synthetic/a.pdf"}]},
+        {"evidence": [{"kind": "document"}]},
+        {"evidence": [{"kind": "document", "ref": "Synthetic/a.pdf", "evidence_date": "x"}]},
+        {"evidence": [{"kind": "document", "ref": "Synthetic/a.pdf", "locator": "p1"}]},
+        {"evidence": ["Synthetic/a.pdf"]},
+    ],
+)
+def test_attest_schema_fail_closed(store, changes):
+    fact = confirmed(store)
+    payload = attest(fact, "Synthetic/a.pdf")
+    for key, value in changes.items():
+        if value is None:
+            payload.pop(key)
+        else:
+            payload[key] = value
+    with pytest.raises(FactError):
+        store.draft(payload)
+
+
+@pytest.mark.parametrize("action", ["add", "replace", "end", "retract"])
+def test_evidence_only_allowed_on_attest(store, action):
+    fact = confirmed(store)
+    payload = attest(fact, "Synthetic/a.pdf", action=action, valid_to="2026-12-01")
+    if action in {"add", "replace"}:
+        payload.pop("target_fact_ids")
+    with pytest.raises(FactError):
+        store.draft(payload)
+
+
+def test_attest_target_rules(tmp_path, store):
+    with pytest.raises(FactError, match="no target facts"):
+        store.draft(attest(claim(), "Synthetic/a.pdf"))
+    fact = confirmed(store)
+    for payload, message in (
+        (attest(claim(77), "Synthetic/a.pdf"), "current owner-stated"),
+        (attest(fact, "Synthetic/a.pdf", value="Other Org"), "must match"),
+        (attest(fact, "Synthetic/a.pdf", valid_from="2026-01-01"), "must match"),
+        (attest(fact, "Synthetic/a.pdf", privacy_class="restricted"), "must match"),
+        (attest(fact, "Synthetic/a.pdf", valid_to="2026-12-01"), "lifecycle"),
+    ):
+        with pytest.raises(FactError, match=message):
+            store.draft(payload)
+    candidate = claim(5, predicate="identity.sex", value="x", privacy_class="health")
+    store.ingest_candidate(candidate)
+    with pytest.raises(FactError, match="current owner-stated"):
+        store.draft(
+            attest(
+                candidate,
+                "Synthetic/a.pdf",
+                predicate="identity.sex",
+                value="x",
+                privacy_class="health",
+            )
+        )
+    ended = confirmed(
+        store,
+        predicate="identity.full_name",
+        value="Avery Linden",
+        privacy_class="personal",
+        valid_from="2020-01-01",
+    )
+    end = store.draft(
+        draft(
+            action="end",
+            target_fact_ids=[ended["fact_id"]],
+            predicate="identity.full_name",
+            value="Avery Linden",
+            privacy_class="personal",
+            valid_from="2020-01-01",
+            valid_to="2026-01-01",
+        )
+    )
+    store.confirm(end["draft_id"], CONFIRM)
+    with pytest.raises(FactError, match="current owner-stated"):
+        store.draft(
+            attest(
+                ended,
+                "Synthetic/a.pdf",
+                predicate="identity.full_name",
+                value="Avery Linden",
+                privacy_class="personal",
+                valid_from="2020-01-01",
+            )
+        )
+
+
+def test_attest_stale_target_at_confirm(store):
+    fact = confirmed(
+        store,
+        predicate="identity.full_name",
+        value="Avery Linden",
+        privacy_class="personal",
+        valid_from="2020-01-01",
+    )
+    readback = dict(
+        predicate="identity.full_name",
+        value="Avery Linden",
+        privacy_class="personal",
+        valid_from="2020-01-01",
+    )
+    first = store.draft(attest(fact, "Synthetic/a.pdf", **readback))
+    twin = store.draft(attest(fact, "Synthetic/a.pdf", **readback))
+    store.confirm(first["draft_id"], CONFIRM)
+    with pytest.raises(FactError, match="already attested"):
+        store.confirm(twin["draft_id"], CONFIRM)
+    stale = store.draft(attest(fact, "Synthetic/b.pdf", **readback))
+    replace = store.draft(
+        draft(
+            action="replace",
+            predicate="identity.full_name",
+            value="Avery Example",
+            privacy_class="personal",
+            valid_from="2026-01-01",
+        )
+    )
+    store.confirm(replace["draft_id"], CONFIRM)
+    with pytest.raises(FactError, match="target changed"):
+        store.confirm(stale["draft_id"], CONFIRM)
+    history = store.read("person:owner", "identity.full_name", include_history=True)
+    old = next(f for f in history["historical"] if f["fact_id"] == fact["fact_id"])
+    assert [e["ref"] for e in old["evidence"]] == ["Synthetic/a.pdf"]
+
+
+def test_save_evidence_append_is_prefix_only_and_claim_immutable(store):
+    fact = confirmed(store)
+    d = store.draft(attest(fact, "Synthetic/a.pdf", "Synthetic/b.pdf"))
+    attested = store.confirm(d["draft_id"], CONFIRM)["facts"][0]
+    for evidence in (
+        attested["evidence"][:1],
+        attested["evidence"][::-1],
+        attested["evidence"],
+        [*attested["evidence"][1:], *_ev("Synthetic/c.pdf", "Synthetic/d.pdf")],
+    ):
+        with store._db() as db, pytest.raises(FactError, match="appended"):
+            store._save(db, {**attested, "evidence": evidence}, "attest", append_evidence=True)
+    grown = {**attested, "evidence": [*attested["evidence"], *_ev("Synthetic/c.pdf")]}
+    with store._db() as db, pytest.raises(FactError, match="immutable"):
+        store._save(db, {**grown, "value": "Other Org"}, "attest", append_evidence=True)
+    # Without the attest mode, evidence stays immutable like every claim field.
+    with store._db() as db, pytest.raises(FactError, match="immutable"):
+        store._save(db, grown, "attest")
+
+
+def test_attest_document_index_provider(store):
+    fact = confirmed(store)
+    seen = []
+
+    def indexed(ref):
+        seen.append(ref)
+        return ref != "Synthetic/missing.pdf"
+
+    store.document_exists = indexed
+    with pytest.raises(FactError, match="not in documents index"):
+        store.draft(attest(fact, "Synthetic/a.pdf", "Synthetic/missing.pdf"))
+    assert store.draft(attest(fact, "Synthetic/a.pdf"))["evidence"][0]["ref"] == "Synthetic/a.pdf"
+    assert seen == ["Synthetic/a.pdf", "Synthetic/missing.pdf", "Synthetic/a.pdf"]
+
+    def broken(ref):
+        raise sqlite3.OperationalError("synthetic: index unavailable")
+
+    store.document_exists = broken
+    with pytest.raises(FactError, match="index unavailable"):
+        store.draft(attest(fact, "Synthetic/a.pdf"))
+
+
+def test_server_document_index_lookup(tmp_path):
+    from memory_store.sqlite_store import SQLiteStore
+
+    index = SQLiteStore(tmp_path / "documents.db")
+    index.db.execute("INSERT INTO files VALUES(?,?)", (DATED, "0" * 64))
+    index.db.commit()
+    lookup_ref = server._document_index_lookup(index)
+    try:
+        assert lookup_ref(DATED) is True
+        assert lookup_ref("Synthetic/absent.pdf") is False
+    finally:
+        index.db.close()
+
+
+def test_ingest_candidate_with_dated_document_ref_passes_and_secrets_fail(store):
+    fact = claim(provenance=_doc(DATED), evidence=_ev("Synthetic/2025-01-01_Other_Example_Doc.pdf"))
+    store.ingest_candidate(fact)
+    assert store.read("person:owner", "employment.employer")["current"] == fact
+    for bad in (
+        claim(2, provenance=_doc("Scans/ghp_FAKEONLYsyntheticTOKEN123.pdf")),
+        # Absolute (invalid-shape) refs keep the whole-payload screen.
+        claim(3, provenance=_doc("/abs/" + DATED)),
+    ):
+        with pytest.raises(FactError, match="credential-like"):
+            store.ingest_candidate(bad)
+
+
+def test_api_attest_confirm_feeds_authority_sources(api, store, monkeypatch):
+    from memory_store import authority
+
+    name = dict(
+        predicate="identity.full_name",
+        value="Avery Linden",
+        privacy_class="personal",
+        valid_from="2020-01-01",
+    )
+    d = api("POST", "/facts/drafts", draft(**name))[1]
+    fact = api("POST", "/facts/confirm", {"draft_id": d["draft_id"], "confirmation": CONFIRM})[1][
+        "facts"
+    ][0]
+    assert api("POST", "/facts/end", attest(fact, DATED, **name))[0] == 400
+    status, d = api("POST", "/facts/drafts", attest(fact, DATED, **name))
+    assert status == 200 and d["evidence"][0]["ref"] == DATED
+    calls = []
+    authority.set_sources_provider(lambda: calls.append(1) or [])
+    try:
+        authority.sources()
+        status, result = api(
+            "POST", "/facts/confirm", {"draft_id": d["draft_id"], "confirmation": CONFIRM}
+        )
+        assert status == 200 and result["facts"][0]["fact_id"] == fact["fact_id"]
+        authority.sources()
+        assert len(calls) == 2
+    finally:
+        authority.set_sources_provider(server._fact_authority_sources)
+    monkeypatch.setenv("DOCUMENTS_ROOT", "/docs/root")
+    assert server._fact_authority_sources() == [
+        {"subject": "person:owner", "names": ["Avery Linden"], "documents": [DATED]}
+    ]

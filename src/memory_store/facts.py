@@ -80,25 +80,30 @@ REGISTRY = {
 }
 
 
+_CREDENTIAL_PATTERNS = (
+    r"(?i)pass(?:word|phrase)|passwd|credential|api[_ -]?key|\bsecret\b|\btoken\b|\bpin\b|\botp\b|\bcvv\b|kennwort|zugangsdaten|access[_ -]?token|bearer\s|authorization\s*:\s*basic|private[_ -]?key|client[_ -]?secret|recovery[_ -]?(?:code|phrase)|seed[_ -]?phrase|пароль|passwort",
+    r"\b[a-fA-F0-9]{32,}\b",
+    r"\b[A-Z2-7]{16,}\b",
+    r"\b(?:sk-|ghp_|github_pat_|xox[baprs]-|AKIA)[A-Za-z0-9_-]+",
+    r"-----BEGIN .*PRIVATE KEY-----",
+    r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+    r"://[^\s/:]+:[^\s/@]+@",
+)
+# Opaque long credential-like strings: prefer rejection over silent retention.
+_OPAQUE_CREDENTIAL = r"\b(?=[A-Za-z0-9_+/=-]{32,}\b)(?=[A-Za-z0-9_+/=-]*[A-Z])(?=[A-Za-z0-9_+/=-]*[a-z])(?=[A-Za-z0-9_+/=-]*\d)[A-Za-z0-9_+/=-]{32,}"
+DOCUMENT_EVIDENCE_LIMIT = 20
+
+
+def _screen_text(value):
+    return "".join(
+        char for char in unicodedata.normalize("NFKC", value) if unicodedata.category(char) != "Cf"
+    )
+
+
 def screen(payload):
     """Conservative defense in depth, not a universal semantic secret detector."""
-    text = "".join(
-        char
-        for char in unicodedata.normalize("NFKC", json.dumps(payload, ensure_ascii=False))
-        if unicodedata.category(char) != "Cf"
-    )
-    patterns = (
-        r"(?i)pass(?:word|phrase)|passwd|credential|api[_ -]?key|\bsecret\b|\btoken\b|\bpin\b|\botp\b|\bcvv\b|kennwort|zugangsdaten|access[_ -]?token|bearer\s|authorization\s*:\s*basic|private[_ -]?key|client[_ -]?secret|recovery[_ -]?(?:code|phrase)|seed[_ -]?phrase|пароль|passwort",
-        r"\b[a-fA-F0-9]{32,}\b",
-        r"\b[A-Z2-7]{16,}\b",
-        r"\b(?:sk-|ghp_|github_pat_|xox[baprs]-|AKIA)[A-Za-z0-9_-]+",
-        r"-----BEGIN .*PRIVATE KEY-----",
-        r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
-        r"://[^\s/:]+:[^\s/@]+@",
-        # Opaque long credential-like strings: prefer rejection over silent retention.
-        r"\b(?=[A-Za-z0-9_+/=-]{32,}\b)(?=[A-Za-z0-9_+/=-]*[A-Z])(?=[A-Za-z0-9_+/=-]*[a-z])(?=[A-Za-z0-9_+/=-]*\d)[A-Za-z0-9_+/=-]{32,}",
-    )
-    if any(re.search(pattern, text) for pattern in patterns):
+    text = _screen_text(json.dumps(payload, ensure_ascii=False))
+    if any(re.search(pattern, text) for pattern in (*_CREDENTIAL_PATTERNS, _OPAQUE_CREDENTIAL)):
         raise FactError("credential-like capture rejected")
 
     def walk(value):
@@ -114,12 +119,82 @@ def screen(payload):
     walk(payload)
 
 
+def document_ref(ref):
+    """Strict documents-root-relative POSIX path shape, or ``FactError``.
+
+    No absolute/home/drive/URL forms, backslashes, control or format characters,
+    surrounding whitespace, empty, ``.`` or ``..`` segments.
+    """
+    if (
+        not isinstance(ref, str)
+        or not 0 < len(ref) <= 512
+        or ref != ref.strip()
+        or ref.startswith(("/", "~"))
+        or "\\" in ref
+        or "://" in ref
+        or re.match(r"[A-Za-z]:", ref)
+        or any(unicodedata.category(char) in {"Cc", "Cf"} for char in ref)
+        or any(part in {"", ".", ".."} or part != part.strip() for part in ref.split("/"))
+    ):
+        raise FactError("invalid document ref")
+    return ref
+
+
+def _is_document_ref(ref):
+    try:
+        document_ref(ref)
+    except FactError:
+        return False
+    return True
+
+
+def _opaque_ref_word(word):
+    """Opaque-credential heuristic for one file/folder name word.
+
+    Names such as ``2025-03-14_Passport_Scan_Example`` join dates and plain
+    words with ``_``/``-``. Such a word is exempt only when every ``_``/``-``
+    piece is all digits, all letters, or shorter than 8 characters; a long
+    mixed letter+digit piece (typical of random tokens) is still opaque.
+    """
+    return re.search(_OPAQUE_CREDENTIAL, word) is not None and any(
+        len(piece) >= 8 and not piece.isdigit() and not piece.isalpha()
+        for piece in re.split(r"[_-]+", word)
+    )
+
+
+def screen_document_ref(ref):
+    """Credential screen for one shape-validated document ref.
+
+    Every credential pattern applies to the whole ref, except the opaque
+    long-string heuristic, which applies per name word (split on whitespace,
+    ``/`` and ``.``; see ``_opaque_ref_word``). Dated, multi-folder file names
+    are therefore not one long "opaque" run, while vendor-prefixed tokens,
+    hex/base32 runs, JWTs, key headers and credential keywords anywhere in the
+    ref are rejected exactly as in ``screen``.
+    """
+    text = _screen_text(document_ref(ref))
+    if any(re.search(pattern, text) for pattern in _CREDENTIAL_PATTERNS) or any(
+        _opaque_ref_word(word) for word in re.split(r"[\s./]+", text)
+    ):
+        raise FactError("credential-like capture rejected")
+
+
 def screen_retained_fact(fact):
-    """Screen every stored field, exempting only schema-validated digest locations."""
+    """Screen every stored field.
+
+    Only schema-validated digest locations are exempt. Shape-valid ``document``
+    refs are screened by ``screen_document_ref`` instead of the whole-payload
+    pass; every other field keeps the full screen.
+    """
     payload = copy.deepcopy(fact)
+    refs = []
     for provenance in [payload["provenance"], *payload.get("evidence", [])]:
         provenance.pop("content_sha256", None)
+        if provenance["kind"] == "document" and _is_document_ref(provenance["ref"]):
+            refs.append(provenance.pop("ref"))
     screen(payload)
+    for ref in refs:
+        screen_document_ref(ref)
 
 
 def semantics(fact):
@@ -337,8 +412,18 @@ def resolve(
 class FactStore:
     """One private store per instance. Drafts are bounded, volatile session state."""
 
-    def __init__(self, path, enabled=False, clock=now, recency_days=60, timezone="UTC"):
+    def __init__(
+        self,
+        path,
+        enabled=False,
+        clock=now,
+        recency_days=60,
+        timezone="UTC",
+        document_exists=None,
+    ):
         self.path, self.enabled, self.clock = str(path), enabled, clock
+        # Optional ``ref -> bool`` documents-index lookup for ``attest`` drafts.
+        self.document_exists = document_exists
         self.recency_days = recency_days
         self.timezone = timezone
         ZoneInfo(timezone)
@@ -470,7 +555,13 @@ class FactStore:
             is not None
         )
 
-    def _save(self, db, fact, action, prior=None):
+    def _save(self, db, fact, action, prior=None, append_evidence=False):
+        """Validate, screen and upsert one fact, then audit the transition.
+
+        Stored claims are immutable except for lifecycle fields. With
+        ``append_evidence`` (owner ``attest`` only) ``evidence`` may also grow,
+        and only by appending: the old list must stay an unchanged prefix.
+        """
         validate("Fact", fact)
         screen_retained_fact(fact)
         previous = db.execute(
@@ -479,6 +570,11 @@ class FactStore:
         if previous:
             old = json.loads(previous[0])
             lifecycle_fields = {"status", "valid_to", "superseded_by", "conflicts_with"}
+            if append_evidence:
+                lifecycle_fields.add("evidence")
+                before, after = old.get("evidence", []), fact.get("evidence", [])
+                if len(after) <= len(before) or after[: len(before)] != before:
+                    raise FactError("evidence may only be appended")
             if {k: v for k, v in old.items() if k not in lifecycle_fields} != {
                 k: v for k, v in fact.items() if k not in lifecycle_fields
             }:
@@ -513,6 +609,56 @@ class FactStore:
                 raise FactError("source suppressed by retraction")
             self._save(db, copy.deepcopy(fact), "ingest")
 
+    def _draft_evidence(self, items):
+        """Shape-check, screen, index-check and de-duplicate attest evidence."""
+        evidence, seen = [], set()
+        for item in items:
+            ref = item["ref"]
+            screen_document_ref(ref)
+            if item.get("evidence_date") is not None:
+                instant(item["evidence_date"])
+            if self.document_exists is not None:
+                try:
+                    indexed = self.document_exists(ref)
+                except Exception:
+                    raise FactError("document index unavailable") from None
+                if not indexed:
+                    raise FactError("document not in documents index")
+            if ref not in seen:
+                seen.add(ref)
+                evidence.append(
+                    {"kind": "document", "ref": ref, "evidence_date": item.get("evidence_date")}
+                )
+        return evidence
+
+    @staticmethod
+    def _attest_items(draft, active):
+        """New evidence for the single attest target; the read-back must match it."""
+        target = next((f for f in active if f["fact_id"] in draft["target_fact_ids"]), None)
+        if (
+            target is None
+            or target["status"] != "current"
+            or target["source_class"] != "owner_stated"
+            or target["valid_to"] is not None
+        ):
+            raise FactError("attest requires a current owner-stated target")
+        if any(
+            target.get(k) != draft.get(k)
+            for k in ("value", "value_type", "unit", "privacy_class", "valid_from")
+        ):
+            raise FactError("read-back must match the target fact")
+        known = {
+            p["ref"]
+            for p in [target["provenance"], *target.get("evidence", [])]
+            if p["kind"] == "document"
+        }
+        new = [item for item in draft["evidence"] if item["ref"] not in known]
+        if not new:
+            raise FactError("evidence already attested")
+        if len(target.get("evidence", [])) + len(new) > DOCUMENT_EVIDENCE_LIMIT:
+            raise FactError("evidence limit reached")
+        return target, new
+
     def draft(self, payload):
         self._enabled()
         self._prune_drafts()
@@ -521,7 +667,14 @@ class FactStore:
         draft = copy.deepcopy(payload)
         if any(k in draft for k in ("draft_id", "expires_at", "will_supersede")):
             raise FactError("server-owned draft fields")
-        screen(draft)
+        # Document refs get the path-aware screen below; every other field,
+        # including the rest of each evidence item, keeps the full screen.
+        screened = copy.deepcopy(draft)
+        if isinstance(screened.get("evidence"), list):
+            for item in screened["evidence"]:
+                if isinstance(item, dict) and isinstance(item.get("ref"), str):
+                    item["ref"] = ""
+        screen(screened)
         draft.update(
             draft_id="d_" + secrets.token_hex(12),
             expires_at=stamp(self.clock() + timedelta(hours=24)),
@@ -558,6 +711,15 @@ class FactStore:
             raise FactError("origin must identify session#message")
         temporal = REGISTRY[draft["predicate"]][0]
         targets = draft.get("target_fact_ids", [])
+        if draft["action"] == "attest":
+            if draft.get("valid_to") is not None:
+                raise FactError("attest cannot change lifecycle")
+            draft["evidence"] = self._draft_evidence(draft["evidence"])
+            if not Path(self.path).exists():
+                raise FactError("no target facts")
+            with self._db() as db:
+                rows = self._rows(db, *slot(draft))
+            draft["evidence"] = self._attest_items(draft, rows)[1]
         if draft["action"] in {"add", "replace"} and targets:
             raise FactError("targets are server-computed for replacements")
         if draft["action"] == "replace" and (
@@ -661,6 +823,16 @@ class FactStore:
                     f["fact_id"] for f in active if f["source_class"] == "owner_stated"
                 }:
                     raise FactError("replacement changed; create a fresh draft")
+                if draft["action"] == "attest":
+                    # Same fact id, value and validity; only document evidence grows.
+                    target, new = self._attest_items(draft, active)
+                    attested = copy.deepcopy(target)
+                    attested["evidence"] = [
+                        *target.get("evidence", []),
+                        *({**item, "extractor": "owner_attest"} for item in new),
+                    ]
+                    self._save(db, attested, "attest", target["status"], append_evidence=True)
+                    created.append(attested)
                 new_id = "f_" + secrets.token_hex(12)
                 if draft["action"] in {"add", "replace"}:
                     conflicts = []
@@ -725,7 +897,7 @@ class FactStore:
                     self._save(db, fact, "confirm")
                     created.append(fact)
                 for old in active:
-                    if old["fact_id"] not in targets:
+                    if old["fact_id"] not in targets or draft["action"] == "attest":
                         continue
                     prior = old["status"]
                     if draft["action"] == "retract":
