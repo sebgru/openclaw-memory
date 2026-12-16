@@ -92,6 +92,8 @@ _CREDENTIAL_PATTERNS = (
 # Opaque long credential-like strings: prefer rejection over silent retention.
 _OPAQUE_CREDENTIAL = r"\b(?=[A-Za-z0-9_+/=-]{32,}\b)(?=[A-Za-z0-9_+/=-]*[A-Z])(?=[A-Za-z0-9_+/=-]*[a-z])(?=[A-Za-z0-9_+/=-]*\d)[A-Za-z0-9_+/=-]{32,}"
 DOCUMENT_EVIDENCE_LIMIT = 20
+# Provenance kinds whose ref is a relative file path (attest evidence, path screen).
+PATH_REF_KINDS = ("document", "curated_file")
 
 
 def _screen_text(value):
@@ -183,14 +185,14 @@ def screen_retained_fact(fact):
     """Screen every stored field.
 
     Only schema-validated digest locations are exempt. Shape-valid ``document``
-    refs are screened by ``screen_document_ref`` instead of the whole-payload
-    pass; every other field keeps the full screen.
+    and ``curated_file`` refs are screened by ``screen_document_ref`` instead of
+    the whole-payload pass; every other field keeps the full screen.
     """
     payload = copy.deepcopy(fact)
     refs = []
     for provenance in [payload["provenance"], *payload.get("evidence", [])]:
         provenance.pop("content_sha256", None)
-        if provenance["kind"] == "document" and _is_document_ref(provenance["ref"]):
+        if provenance["kind"] in PATH_REF_KINDS and _is_document_ref(provenance["ref"]):
             refs.append(provenance.pop("ref"))
     screen(payload)
     for ref in refs:
@@ -420,10 +422,13 @@ class FactStore:
         recency_days=60,
         timezone="UTC",
         document_exists=None,
+        curated_file_exists=None,
     ):
         self.path, self.enabled, self.clock = str(path), enabled, clock
         # Optional ``ref -> bool`` documents-index lookup for ``attest`` drafts.
         self.document_exists = document_exists
+        # Optional ``ref -> bool`` main (workspace) index lookup for curated files.
+        self.curated_file_exists = curated_file_exists
         self.recency_days = recency_days
         self.timezone = timezone
         ZoneInfo(timezone)
@@ -613,21 +618,26 @@ class FactStore:
         """Shape-check, screen, index-check and de-duplicate attest evidence."""
         evidence, seen = [], set()
         for item in items:
-            ref = item["ref"]
+            kind, ref = item["kind"], item["ref"]
             screen_document_ref(ref)
             if item.get("evidence_date") is not None:
                 instant(item["evidence_date"])
-            if self.document_exists is not None:
+            exists, index = (
+                (self.document_exists, "documents")
+                if kind == "document"
+                else (self.curated_file_exists, "workspace")
+            )
+            if exists is not None:
                 try:
-                    indexed = self.document_exists(ref)
+                    indexed = exists(ref)
                 except Exception:
-                    raise FactError("document index unavailable") from None
+                    raise FactError(f"{index} index unavailable") from None
                 if not indexed:
-                    raise FactError("document not in documents index")
-            if ref not in seen:
-                seen.add(ref)
+                    raise FactError(f"{kind} not in {index} index")
+            if (kind, ref) not in seen:
+                seen.add((kind, ref))
                 evidence.append(
-                    {"kind": "document", "ref": ref, "evidence_date": item.get("evidence_date")}
+                    {"kind": kind, "ref": ref, "evidence_date": item.get("evidence_date")}
                 )
         return evidence
 
@@ -648,11 +658,11 @@ class FactStore:
         ):
             raise FactError("read-back must match the target fact")
         known = {
-            p["ref"]
+            (p["kind"], p["ref"])
             for p in [target["provenance"], *target.get("evidence", [])]
-            if p["kind"] == "document"
+            if p["kind"] in PATH_REF_KINDS
         }
-        new = [item for item in draft["evidence"] if item["ref"] not in known]
+        new = [item for item in draft["evidence"] if (item["kind"], item["ref"]) not in known]
         if not new:
             raise FactError("evidence already attested")
         if len(target.get("evidence", [])) + len(new) > DOCUMENT_EVIDENCE_LIMIT:
@@ -824,7 +834,7 @@ class FactStore:
                 }:
                     raise FactError("replacement changed; create a fresh draft")
                 if draft["action"] == "attest":
-                    # Same fact id, value and validity; only document evidence grows.
+                    # Same fact id, value and validity; only file evidence grows.
                     target, new = self._attest_items(draft, active)
                     attested = copy.deepcopy(target)
                     attested["evidence"] = [

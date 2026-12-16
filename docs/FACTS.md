@@ -150,15 +150,15 @@ writes workspace memory files.
   Forgetting a replacement never resurrects its superseded predecessor: its old
   exclusive end remains, and now-tombstoned link IDs may remain for audit/history.
   A new assertion needs its own proposal/confirmation.
-- `attest`: attach document evidence to one existing fact (see below). The fact
+- `attest`: attach document or curated-file evidence to one existing fact (see below). The fact
   keeps its ID, value, validity, privacy, confirmation and provenance; only
   `evidence[]` grows.
 
 ### Attest: document evidence for a current fact
 
-Which documents back a fact is personal knowledge, so it lives on the fact,
-never in configuration. An `attest` draft names exactly one target and the
-documents that support it:
+Which documents and curated files back a fact is personal knowledge, so it
+lives on the fact, never in configuration. An `attest` draft names exactly one
+target and the documents or curated workspace files that support it:
 
 ```json
 {
@@ -173,7 +173,8 @@ documents that support it:
   "privacy_class": "personal",
   "evidence": [
     {"kind": "document", "ref": "Identity/2025-03-14_Example_Passport_Scan.pdf",
-     "evidence_date": "2025-03-14"}
+     "evidence_date": "2025-03-14"},
+    {"kind": "curated_file", "ref": "notes/example-registry.md", "evidence_date": null}
   ],
   "origin": {
     "session_ref": "session:example#proposal-message",
@@ -183,22 +184,24 @@ documents that support it:
 ```
 
 - `evidence` is allowed only on `attest`, which requires it (1–20 items) and
-  exactly one `target_fact_ids` entry. Items take only `kind` (`document`),
-  `ref` and an optional `evidence_date` (date or `null`); no excerpts, locators
-  or other keys.
-- `ref` is a POSIX path relative to `DOCUMENTS_ROOT`: no leading `/` or `~`, no
+  exactly one `target_fact_ids` entry. Items take only `kind` (`document` or
+  `curated_file`), `ref` and an optional `evidence_date` (date or `null`); no
+  excerpts, locators or other keys.
+- `ref` is a POSIX path relative to `DOCUMENTS_ROOT` (`document`) or to the
+  indexed workspace (`curated_file`): no leading `/` or `~`, no
   drive letter, URL, backslash, empty/`.`/`..` segment, surrounding whitespace,
   or control/format character; at most 512 characters. Absolute paths are
   rejected, not rewritten.
-- When the documents lane is configured, each ref must exist in its index
-  (`files.path`). If the index cannot be read, the draft fails closed.
+- When the documents lane is configured, each `document` ref must exist in its
+  index (`files.path`). Each `curated_file` ref must exist in the main
+  (workspace) index. If an index cannot be read, the draft fails closed.
 - The target must be the open-ended (`valid_to` null) `current`, `owner_stated`
   fact of the slot. The read-back `value`, `value_type`, `unit`, `valid_from` and
   `privacy_class` must equal the target's, so the owner sees what is being
   attested. A draft `valid_to` is refused. Static predicates such as
   `identity.date_of_birth` can be attested.
-- Refs are de-duplicated within the draft and against the target's existing
-  document provenance and evidence. The returned draft lists only new refs. If
+- Refs are de-duplicated by `(kind, ref)` within the draft and against the
+  target's existing document/curated-file provenance and evidence. The returned draft lists only new refs. If
   none are new, the draft fails (`evidence already attested`). The fact's
   `evidence` list is capped at 20; an attest that would exceed it fails.
 - `/facts/confirm` re-checks the target and recomputes the new refs. A target
@@ -208,8 +211,10 @@ documents that support it:
   is recorded, and the response is `facts: [<updated fact>]` with the same
   `fact_id`. Stored evidence can only be appended to; reordering, removal and
   any other field change remain refused as claim mutation.
-- Like every confirm, it refreshes the authority-document cache. The
-  authority prior then sees the new refs (see the README).
+- Like every confirm, it refreshes the authority-source cache. The
+  authority prior then sees the new refs (see the README): `document` refs as
+  authoritative documents, `curated_file` refs as authoritative curated files
+  for that fact's person.
 
 #### OpenClaw adapter payload (follow-up in openclaw-memory-adapter)
 
@@ -218,13 +223,13 @@ repository. Until it is updated, the tool path cannot create attest drafts. It
 needs:
 
 - `attest` in the `action` enum and an optional `evidence` parameter
-  (`[{kind:"document", ref, evidence_date?}]`) passed through unchanged
-  (no path rewriting; refs must already be documents-root relative).
+  (`[{kind:"document"|"curated_file", ref, evidence_date?}]`) passed through
+  unchanged (no path rewriting; refs must already be relative).
 - For `attest`, `target_fact_ids` must contain exactly the one current fact ID,
   and value/value_type/unit/valid_from/privacy_class must be copied from
   `GET /facts/current`.
 - The read-back must show the target ID, the unchanged value and the list of
-  new document refs returned in the draft's `evidence`.
+  new refs returned in the draft's `evidence`.
 - The existing single-pending-draft rule and five-minute confirm window apply
   unchanged.
 
@@ -318,7 +323,7 @@ Only the schema-validated `content_sha256` fields directly inside provenance and
 evidence provenance are exempt from credential heuristics. A similarly named key
 inside an arbitrary structured claim is not an exemption.
 
-`document` refs with a valid relative path shape (rules under *Attest*) use a
+`document` and `curated_file` refs with a valid relative path shape (rules under *Attest*) use a
 path-aware screen instead of the whole-payload pass. Credential keywords,
 vendor-prefixed tokens (`ghp_`, `sk-`, `github_pat_`, `xox?-`, `AKIA`), hex and
 base32 runs, JWTs and private-key headers are matched against the whole ref as
