@@ -3,6 +3,12 @@
 import re
 from dataclasses import dataclass
 
+# Bump whenever chunk boundaries, chunk text or line anchors change. The main
+# index folds it into each file digest and the document index into its index
+# profile, so already indexed files are re-chunked instead of keeping old chunks.
+# 2: chunks are anchored at their first text line (v1.38.0).
+CHUNKER_VERSION = 2
+
 
 @dataclass(frozen=True)
 class MarkdownChunk:

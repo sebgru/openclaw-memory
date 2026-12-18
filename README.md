@@ -276,6 +276,25 @@ unchanged, so a transient failure after a successful index cannot leave
 longer on disk and was never indexed are purged during the same scan, so a
 deleted or renamed file cannot pin `files_with_errors` above zero either.
 
+## Chunker version and re-chunking
+
+`CHUNKER_VERSION` (in `memory_store/chunker.py`) is bumped whenever chunk
+boundaries, chunk text or line anchors change. Version 2 anchors each chunk at
+its first text line (v1.38.0).
+
+- **Main, archive and mail indexes.** The stored file digest is SHA-256 of the
+  chunker version plus the file content. After upgrading to a build with a new
+  chunker version, the first `POST /index` (and `POST /archive/index`, and the
+  next mail index run) re-chunks and re-embeds every file once, reporting them
+  as `changed`; later scans skip unchanged files again. The work is per file
+  and committed file by file, so an interrupted scan resumes where it stopped.
+  The one-time cost is one embedding call per chunk of the corpus.
+- **Documents.** The chunker version is part of the recorded document index
+  profile (`meta<N>|chunker<N>|header=..|datekeys=..`). Normal document scans
+  never re-index unchanged files; existing document chunks keep their old line
+  anchors until the bounded re-index (see [Re-index command](#re-index-command))
+  is run with approval.
+
 ## Converted-document deployment
 
 Keep the existing conversion pipeline unchanged. Mount only its Markdown
@@ -345,7 +364,8 @@ stored heading, body and chunk ids are unchanged.
 
 Normal scans skip unchanged files. After changing `DOCUMENTS_CONTEXT_HEADER`
 or `DOCUMENTS_DATE_FRONTMATTER_KEYS` (both are part of the recorded index profile),
-or to backfill metadata for existing chunks, run the bounded, resumable
+after upgrading to a build with a new metadata or chunker version (also part of
+the profile), or to backfill metadata for existing chunks, run the bounded, resumable
 re-index; each call processes up to `max_files` files whose recorded index
 profile differs from the current one:
 

@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .chunker import chunk_markdown
+from .chunker import CHUNKER_VERSION, chunk_markdown
 from .embeddings import hash_embedding
 
 logger = logging.getLogger("memory_store.indexer")
@@ -21,6 +21,14 @@ class ScanStats:
 
     def as_dict(self):
         return asdict(self)
+
+
+def file_digest(content: str) -> str:
+    """Stored digest of a file: its content plus the chunker version.
+
+    A chunker change therefore re-chunks every file exactly once on the next scan.
+    """
+    return hashlib.sha256(f"chunker{CHUNKER_VERSION}\0{content}".encode()).hexdigest()
 
 
 class Indexer:
@@ -81,7 +89,7 @@ class Indexer:
                 continue
             content = path.read_text(encoding="utf-8")
             seen.add(rel)
-            digest, old = hashlib.sha256(content.encode()).hexdigest(), self.store.file_digest(rel)
+            digest, old = file_digest(content), self.store.file_digest(rel)
             if old == digest:
                 stats.unchanged += 1
                 logger.debug("unchanged: %s", rel)
