@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .chunker import chunk_markdown
+from .chunker import CHUNKER_VERSION, chunk_markdown
 from .doc_metadata import (
     DEFAULT_FRONTMATTER_DATE_KEYS,
     METADATA_VERSION,
@@ -108,9 +108,15 @@ class DocumentIndexer:
 
     @property
     def profile(self):
-        """How files are indexed (version, header flag, ordered date keys); ``reindex`` redoes others."""
+        """How files are indexed (metadata and chunker versions, header flag, ordered date keys).
+
+        ``reindex`` redoes files recorded under another profile.
+        """
         keys = hashlib.sha256("\0".join(self.frontmatter_date_keys).encode()).hexdigest()[:12]
-        return f"meta{METADATA_VERSION}|header={int(self.context_header)}|datekeys={keys}"
+        return (
+            f"meta{METADATA_VERSION}|chunker{CHUNKER_VERSION}"
+            f"|header={int(self.context_header)}|datekeys={keys}"
+        )
 
     def _profiles(self):
         return dict(self.store.db.execute("SELECT path, profile FROM document_index_profile"))

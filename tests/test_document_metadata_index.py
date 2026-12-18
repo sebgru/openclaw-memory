@@ -14,7 +14,7 @@ from threading import Thread
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 from memory_store import server
-from memory_store.chunker import chunk_markdown
+from memory_store.chunker import CHUNKER_VERSION, chunk_markdown
 from memory_store.doc_metadata import METADATA_VERSION
 from memory_store.document_indexer import DocumentIndexer
 from memory_store.sqlite_store import DOC_METADATA_COLUMNS, SQLiteStore
@@ -224,7 +224,11 @@ class IndexingMetadataTests(unittest.TestCase):
     def test_flag_defaults_to_off(self):
         self.assertFalse(self.indexer().context_header)
         profile = self.indexer().profile
-        self.assertTrue(profile.startswith(f"meta{METADATA_VERSION}|header=0|datekeys="))
+        self.assertTrue(
+            profile.startswith(
+                f"meta{METADATA_VERSION}|chunker{CHUNKER_VERSION}|header=0|datekeys="
+            )
+        )
         self.assertEqual(profile, self.indexer().profile)
         self.assertNotEqual(profile, self.indexer(context_header=True).profile)
 
