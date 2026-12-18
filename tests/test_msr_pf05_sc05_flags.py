@@ -36,9 +36,23 @@ def test_exact_transcript_rows_join_rerank_pool(monkeypatch):
     monkeypatch.setattr(nimble, "settings", lambda: ("http://x", 1, 15))
     monkeypatch.setattr(nimble, "_skip_until", 0)
     monkeypatch.setattr(
-        nimble, "_score_all", lambda e, d, q, items: [1.0 if i["text"] == "answer" else 0.0 for i in items]
+        nimble,
+        "_score_all",
+        lambda e, d, q, items: [1.0 if i["text"] == "answer" else 0.0 for i in items],
     )
     monkeypatch.delenv("NIMBLE_RERANK_EXACT_TRANSCRIPTS", raising=False)
     assert [r["text"] for r in nimble.rerank("q", rows)] == ["echo", "pinned", "answer"]
     monkeypatch.setenv("NIMBLE_RERANK_EXACT_TRANSCRIPTS", "1")
     assert [r["text"] for r in nimble.rerank("q", rows)] == ["pinned", "answer", "echo"]
+
+
+def test_variant_key_ignores_non_documents_and_headingless_rows():
+    assert fusion._variant_key({"source": "memory", "path": "a.md", "heading": "x"}) is None
+    assert fusion._variant_key({"source": "document", "path": ""}) is None
+    assert fusion._variant_key({"source": "document", "path": "c/a.md", "heading": ""}) is None
+
+
+def test_final_variant_only_swaps_with_its_own_draft():
+    rows = [_doc("2026-01-26 contract"), _doc("2026-01-29 memo-signed"), _doc("x-final", "Other")]
+    out = [row["path"] for row in fusion._prefer_final_variants(rows)]
+    assert out == [row["path"] for row in rows]

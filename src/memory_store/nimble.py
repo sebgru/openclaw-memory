@@ -304,10 +304,14 @@ def _pinned_exact():
     raw = os.getenv("NIMBLE_RERANK_EXACT_TRANSCRIPTS", "").strip().lower()
     if raw not in {"1", "true", "yes", "on"}:
         return lambda item: bool(item.get("exact_match"))
-    return lambda item: bool(item.get("exact_match")) and item.get("source") not in {
-        "archive",
-        "session",
-    }
+    return lambda item: (
+        bool(item.get("exact_match"))
+        and item.get("source")
+        not in {
+            "archive",
+            "session",
+        }
+    )
 
 
 def rerank(query, results):

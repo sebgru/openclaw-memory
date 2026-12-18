@@ -49,8 +49,8 @@ def chunk_markdown(markdown: str, max_chars: int = 1600) -> list[MarkdownChunk]:
             else:
                 for offset in range(0, len(paragraph), max_chars):
                     part = paragraph[offset : offset + max_chars]
-                    line = paragraph_line + paragraph.count("\n", 0, offset)
-                    chunks.append(MarkdownChunk(title, part, line))
+                    part_line = paragraph_line + paragraph.count("\n", 0, offset)
+                    chunks.append(MarkdownChunk(title, part, part_line))
                 current = ""
         if current:
             chunks.append(MarkdownChunk(title, current, current_line))
