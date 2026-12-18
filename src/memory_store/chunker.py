@@ -35,24 +35,41 @@ def chunk_markdown(markdown: str, max_chars: int = 1600) -> list[MarkdownChunk]:
         sections.append((heading, start, lines))
     chunks: list[MarkdownChunk] = []
     for title, start_line, body in sections:
-        paragraphs = re.split(r"\n\s*\n", "\n".join(body).strip())
         current = ""
         current_line = start_line
-        for paragraph in paragraphs:
-            paragraph = paragraph.strip()
-            if not paragraph:  # pragma: no cover - section guard makes this unreachable
-                continue
+        for paragraph, paragraph_line in _paragraphs(body, start_line):
             candidate = f"{current}\n\n{paragraph}" if current else paragraph
             if current and len(candidate) > max_chars:
                 chunks.append(MarkdownChunk(title, current, current_line))
-                current, current_line = paragraph, start_line
+                current, current_line = paragraph, paragraph_line
             elif len(candidate) <= max_chars:
+                if not current:
+                    current_line = paragraph_line
                 current = candidate
             else:
                 for offset in range(0, len(paragraph), max_chars):
                     part = paragraph[offset : offset + max_chars]
-                    chunks.append(MarkdownChunk(title, part, start_line + offset // 80))
+                    part_line = paragraph_line + paragraph.count("\n", 0, offset)
+                    chunks.append(MarkdownChunk(title, part, part_line))
                 current = ""
         if current:
             chunks.append(MarkdownChunk(title, current, current_line))
     return chunks
+
+
+def _paragraphs(body: list[str], first_line: int) -> list[tuple[str, int]]:
+    """Blank-line separated paragraphs with the 1-based line of their first text line."""
+    paragraphs: list[tuple[str, int]] = []
+    run: list[str] = []
+    run_line = first_line
+    for number, line in enumerate(body, first_line):
+        if line.strip():
+            if not run:
+                run_line = number
+            run.append(line)
+        elif run:
+            paragraphs.append(("\n".join(run).strip(), run_line))
+            run = []
+    if run:
+        paragraphs.append(("\n".join(run).strip(), run_line))
+    return paragraphs
