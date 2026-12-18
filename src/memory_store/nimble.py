@@ -295,6 +295,21 @@ def _is_deadline(exc):
     return isinstance(getattr(exc, "reason", None), TimeoutError)
 
 
+def _pinned_exact():
+    """Exact rows bypass Nimble; ``NIMBLE_RERANK_EXACT_TRANSCRIPTS`` reranks transcript ones.
+
+    A verbatim query match inside a chat transcript is usually an earlier echo of the same
+    question, not its answer, so it competes in the reranked pool like any other row.
+    """
+    raw = os.getenv("NIMBLE_RERANK_EXACT_TRANSCRIPTS", "").strip().lower()
+    if raw not in {"1", "true", "yes", "on"}:
+        return lambda item: bool(item.get("exact_match"))
+    return lambda item: bool(item.get("exact_match")) and item.get("source") not in {
+        "archive",
+        "session",
+    }
+
+
 def rerank(query, results):
     """Reorder bounded non-exact candidates; any failure returns baseline intact."""
     config = settings()
@@ -306,11 +321,12 @@ def rerank(query, results):
         return results
     endpoint, deadline, cap = config
     baseline = list(results)
-    exact = [item for item in baseline if item.get("exact_match")]
-    selected = [item for item in baseline if not item.get("exact_match")][:cap]
+    pinned = _pinned_exact()
+    exact = [item for item in baseline if pinned(item)]
+    selected = [item for item in baseline if not pinned(item)][:cap]
     selected_ids = {id(item) for item in selected}
     remaining_non_exact = [
-        item for item in baseline if not item.get("exact_match") and id(item) not in selected_ids
+        item for item in baseline if not pinned(item) and id(item) not in selected_ids
     ]
     if not selected:
         _record("skipped")

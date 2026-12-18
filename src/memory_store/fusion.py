@@ -258,17 +258,57 @@ def fuse_scopes(lanes, today=None, *, identity_cache=None, group_members=None):
     return results
 
 
+_DATE_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}[\s_-]*")
+_FINAL_MARK = re.compile(r"[\s_-](signed|final|executed|unterschrieben|unterzeichnet)$")
+
+
+def _variant_stem(path, dated=False):
+    stem = path.stem.casefold()
+    return _DATE_PREFIX.sub("", stem) if dated else stem
+
+
+def _variant_key(row):
+    if row.get("source") != "document" or not row.get("path"):
+        return None
+    path = PurePosixPath(str(row["path"]))
+    heading = str(row.get("heading") or "").strip().casefold()
+    stem = _variant_stem(path, True)
+    if not heading or not stem:
+        return None
+    base = _FINAL_MARK.sub("", stem)
+    return (str(path.parent).casefold(), heading, base), base != stem
+
+
+def _prefer_final_variants(rows):
+    """Within the first ten rows, a finality-marked variant takes its draft's slot."""
+    rows = list(rows)
+    head = min(len(rows), 10)
+    for later in range(head):
+        key = _variant_key(rows[later])
+        if not key or not key[1]:
+            continue
+        for earlier in range(later):
+            other = _variant_key(rows[earlier])
+            if other and not other[1] and other[0] == key[0]:
+                rows[earlier], rows[later] = rows[later], rows[earlier]
+                break
+    return rows
+
+
 def demote_document_variants(rows):
     """Move related document variants beyond the first ten positions."""
     if os.getenv("DOCUMENT_VARIANT_DEDUP", "").strip().lower() not in {"1", "true", "yes", "on"}:
         return rows
+    dated = os.getenv("DOCUMENT_VARIANT_DATED", "").strip().lower() in {"1", "true", "yes", "on"}
+    if dated:
+        rows = _prefer_final_variants(rows)
     kept, deferred = [], []
     deep_copies: set[int] = set()
     seen: list[tuple[str, str, str]] = []
     for index, row in enumerate(rows):
         path = PurePosixPath(str(row.get("path") or ""))
         heading = str(row.get("heading") or "").strip().casefold()
-        stem = path.stem.casefold()
+        stem = _variant_stem(path, dated)
         eligible = row.get("source") == "document" and heading and stem and row.get("path")
 
         def related(other, path=path, heading=heading, stem=stem):

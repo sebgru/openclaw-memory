@@ -488,6 +488,12 @@ _ATTRIBUTE_V2 = frozenset(
 )
 _STRONG_PHRASES_V2 = ("place of birth",)
 
+# Owner-rule vocabulary used only when ``PERSONAL_DETECT_CONVENTIONS`` is enabled; it
+# still needs a possessive/family word ("the convention for sending me files").
+_ATTRIBUTE_CONVENTIONS = frozenset(
+    "convention conventions rule rules konvention konventionen regel regeln".split()
+)
+
 # First-person singular words: the query is about the owner, not "our"/"your".
 _FIRST_PERSON = frozenset(
     "my mine me i mein meine meinen meinem meiner meines ich mir mich".split()
@@ -570,6 +576,8 @@ def personal_query(query: str) -> tuple[bool, str | None]:
         possessive = "'s"
     family = next((w for w in words if w in _FAMILY or w in names), None)
     attributes = _ATTRIBUTE | _ATTRIBUTE_V2 if v2 else _ATTRIBUTE
+    if _flag("PERSONAL_DETECT_CONVENTIONS", False):
+        attributes = attributes | _ATTRIBUTE_CONVENTIONS
     attribute = next((w for w in words if w in attributes), None)
     if possessive and family:
         return True, f"family:{possessive} {family}"
