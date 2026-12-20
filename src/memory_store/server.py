@@ -337,6 +337,11 @@ def env_int(name, default):
     return int(os.getenv(name, str(default)))
 
 
+def env_flag(name):
+    """True when *name* is set to 1/true/yes/on; read per call so flags can be toggled."""
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 PROMPT_MIN_RELEVANCE = env_float("PROMPT_MIN_RELEVANCE", 0.2)
 EXACT_MATCH_BOOST = env_float("EXACT_MATCH_BOOST", 1.0)
 TERM_COVERAGE_WEIGHT = env_float("TERM_COVERAGE_WEIGHT", 0.3)
@@ -763,13 +768,27 @@ def exact_match_bonus(query, item, fuzzy_terms=()):
     path_text = _relaxed_text(item.get("path", ""))
     if len(needle) >= MIN_TERM_LENGTH and (needle in haystack or needle in path_text):
         return EXACT_MATCH_BOOST, True
-    terms = [term for term in needle.split() if len(term) >= MIN_TERM_LENGTH]
+    tokens = needle.split()
+    identifiers: set[str] = set()
+    if env_flag("EXACT_MATCH_ID_TERMS"):
+        # Digit-bearing tokens (PR/issue numbers, versions, model IDs) are coverage
+        # terms from two characters and must match a whole token, not a substring.
+        identifiers = {t for t in tokens if len(t) >= 2 and any(ch.isdigit() for ch in t)}
+        terms = [t for t in tokens if len(t) >= MIN_TERM_LENGTH and t not in identifiers]
+        terms += [t for t in tokens if t in identifiers]
+    else:
+        terms = [term for term in tokens if len(term) >= MIN_TERM_LENGTH]
     if not terms:
         return 0.0, False
     fuzzy_terms = set(fuzzy_terms)
-    matched = sum(
-        1 for term in terms if term in haystack or term in path_text or term in fuzzy_terms
-    )
+    words = set(haystack.split()) | set(path_text.split()) if identifiers else set()
+
+    def has(term):
+        if term in identifiers:
+            return term in words
+        return term in haystack or term in path_text or term in fuzzy_terms
+
+    matched = sum(1 for term in terms if has(term))
     if matched == len(terms) and len(terms) >= 2:
         return FULL_COVERAGE_BOOST, False
     return TERM_COVERAGE_WEIGHT * matched / len(terms), False
