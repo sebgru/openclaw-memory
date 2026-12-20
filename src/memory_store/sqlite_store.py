@@ -1,4 +1,5 @@
 import os
+import re
 import sqlite3
 import threading
 from contextlib import closing, contextmanager
@@ -42,8 +43,17 @@ _BILINGUAL_PAIRS = (
 _BILINGUAL_TERMS = {word: other for a, b in _BILINGUAL_PAIRS for word, other in ((a, b), (b, a))}
 
 
+def _hyphen_split_enabled():
+    return os.getenv("LEXICAL_HYPHEN_SPLIT", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _lexical_terms(query, expand=False):
-    """Keep original FTS terms and append exact curated translations once."""
+    """Keep original FTS terms and append exact curated translations once.
+
+    With ``LEXICAL_HYPHEN_SPLIT`` the parts (3+ characters) of hyphenated terms are
+    appended as extra OR terms, so ``credit-data`` also matches ``credit`` or ``data``
+    on their own instead of only the strict phrase. Query side only.
+    """
     terms = [term.replace('"', "") for term in query.split() if term]
     if expand:
         seen = {term.casefold() for term in terms}
@@ -52,6 +62,15 @@ def _lexical_terms(query, expand=False):
             if translation and translation not in seen:
                 terms.append(translation)
                 seen.add(translation)
+    if _hyphen_split_enabled():
+        seen = {term.casefold() for term in terms}
+        for term in tuple(terms):
+            if "-" not in term:
+                continue
+            for part in re.split(r"-+", term.strip("?!.,;:")):
+                if len(part) >= 3 and part.casefold() not in seen:
+                    terms.append(part)
+                    seen.add(part.casefold())
     return terms
 
 
