@@ -17,12 +17,9 @@ from .doc_metadata import (
     extract_document_metadata,
     ocr_quality,
 )
+from .indexer import IndexBusyError
 
 logger = logging.getLogger("memory_store.documents")
-
-
-class IndexBusyError(RuntimeError):
-    """Another document index run holds the scan lock."""
 
 
 def _lock_wait_seconds():

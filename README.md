@@ -135,6 +135,10 @@ cross-lingual variant was used, and `personal_fact` (`detected`, `reason`, `boos
 `personal_fact_boost: {from_rank, to_rank}` (inside `fusion_debug` in RRF mode).
 
 - `POST /index` scans and incrementally indexes Markdown files; response includes added, changed, removed, and unchanged counts.
+  Unchanged files (same content digest) are skipped; each changed chunk is embedded once, outside the SQLite
+  write transaction. A trigger that arrives while a run already holds the index lock returns `409` instead of
+  queueing another pass (same for `POST /archive/index`); `GET /archive/status` returns a JSON `503` if the
+  database is briefly locked.
 - `GET /search?q=...&limit=10` returns ranked results combining FTS5 and vector scores.
 - `GET /unified/search?q=...&limit=10&scope=all&profile=tool` searches the main index and,
   when configured, the explicit archive and document indexes. `scope` may be

@@ -12,6 +12,10 @@ from .embeddings import hash_embedding
 logger = logging.getLogger("memory_store.indexer")
 
 
+class IndexBusyError(RuntimeError):
+    """Another index run already holds the scan lock."""
+
+
 @dataclass
 class ScanStats:
     added: int = 0
@@ -55,14 +59,22 @@ class Indexer:
         self.lock_path = db_path + ".lock" if db_path else str(self.root / ".index.lock")
 
     def scan(self):
-        self.store.set_index_metadata("last_index_started_at", datetime.now(UTC).isoformat())
-        self.store.set_index_metadata("last_index_error", "")
         if not self.root.is_dir():
             error = f"document root does not exist: {self.root}"
+            self.store.set_index_metadata("last_index_started_at", datetime.now(UTC).isoformat())
             self.store.set_index_metadata("last_index_error", error)
             raise FileNotFoundError(error)
         with open(self.lock_path, "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            # Fail fast instead of queueing: a periodic trigger arriving while a
+            # long run is in progress must not stack another full pass behind it.
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise IndexBusyError("index already running") from None
+            # Record the start only once the lock is held, so the timestamp
+            # describes the running pass rather than the latest trigger.
+            self.store.set_index_metadata("last_index_started_at", datetime.now(UTC).isoformat())
+            self.store.set_index_metadata("last_index_error", "")
             try:
                 result = self._scan()
                 self.store.set_index_metadata(
@@ -103,13 +115,29 @@ class Indexer:
                 )
                 for n, c in enumerate(chunk_markdown(content, self.chunk_size))
             ]
-            self.store.upsert_file(rel, digest, chunks, self.embed)
+            # Embed once, outside any SQLite transaction: the write below then
+            # only inserts precomputed rows, so readers (status/search) are not
+            # locked out for the duration of remote embedding calls, and the
+            # vector store reuses the same vectors instead of re-embedding.
+            vectors = {}
+            for _cid, heading, body, _line in chunks:
+                text = f"{heading} {body}"
+                if text not in vectors:
+                    vectors[text] = self.embed(text)
+            self.store.upsert_file_precomputed(
+                rel,
+                digest,
+                [
+                    (cid, heading, body, line, vectors[f"{heading} {body}"])
+                    for cid, heading, body, line in chunks
+                ],
+            )
             if self.vector_store:
                 if old:
                     self.vector_store.delete_file(rel)
                 self.vector_store.upsert(
                     [(cid, rel, heading, body, line) for cid, heading, body, line in chunks],
-                    self.embed,
+                    lambda text, *_args, _vectors=vectors, **_kwargs: _vectors[text],
                 )
             if old is None:
                 stats.added += 1
