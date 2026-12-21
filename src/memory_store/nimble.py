@@ -13,6 +13,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
+from . import rerank_policy
+
 logger = logging.getLogger(__name__)
 
 LOCAL_HOSTS = {"localhost", "ollama-coder", "ollama-rerank"}
@@ -300,9 +302,10 @@ def _pinned_exact():
 
     A verbatim query match inside a chat transcript is usually an earlier echo of the same
     question, not its answer, so it competes in the reranked pool like any other row.
+    ``RERANK_TRANSCRIPT_ECHO_GUARD`` (default on) implies the same for transcript rows.
     """
     raw = os.getenv("NIMBLE_RERANK_EXACT_TRANSCRIPTS", "").strip().lower()
-    if raw not in {"1", "true", "yes", "on"}:
+    if raw not in {"1", "true", "yes", "on"} and not rerank_policy.echo_guard_enabled():
         return lambda item: bool(item.get("exact_match"))
     return lambda item: (
         bool(item.get("exact_match"))
@@ -357,8 +360,5 @@ def rerank(query, results):
         return baseline
 
     _record("applied", len(selected), started)
-    selected_sorted = [
-        item
-        for _, item in sorted(enumerate(selected), key=lambda pair: (-scores[pair[0]], pair[0]))
-    ]
+    selected_sorted = rerank_policy.order(selected, scores)
     return exact + selected_sorted + remaining_non_exact

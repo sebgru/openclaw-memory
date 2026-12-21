@@ -41,8 +41,13 @@ def test_exact_transcript_rows_join_rerank_pool(monkeypatch):
         lambda e, d, q, items: [1.0 if i["text"] == "answer" else 0.0 for i in items],
     )
     monkeypatch.delenv("NIMBLE_RERANK_EXACT_TRANSCRIPTS", raising=False)
+    monkeypatch.setenv("RERANK_TRANSCRIPT_ECHO_GUARD", "0")
     assert [r["text"] for r in nimble.rerank("q", rows)] == ["echo", "pinned", "answer"]
+    # The transcript echo guard (default on) reranks transcript exact rows by itself.
+    monkeypatch.delenv("RERANK_TRANSCRIPT_ECHO_GUARD")
+    assert [r["text"] for r in nimble.rerank("q", rows)] == ["pinned", "answer", "echo"]
     monkeypatch.setenv("NIMBLE_RERANK_EXACT_TRANSCRIPTS", "1")
+    monkeypatch.setenv("RERANK_TRANSCRIPT_ECHO_GUARD", "0")
     assert [r["text"] for r in nimble.rerank("q", rows)] == ["pinned", "answer", "echo"]
 
 
