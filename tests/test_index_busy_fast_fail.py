@@ -72,18 +72,32 @@ class BatchedFtsDeleteTests(unittest.TestCase):
             finally:
                 store.db.set_trace_callback(None)
 
-            fts_deletes = [s for s in statements if s.lstrip().upper().startswith("DELETE FROM CHUNKS_FTS")]
+            fts_deletes = [
+                s for s in statements if s.lstrip().upper().startswith("DELETE FROM CHUNKS_FTS")
+            ]
             self.assertEqual(len(fts_deletes), 3)  # ceil(n / batch), not n
 
             db = store.db
-            self.assertEqual(db.execute("SELECT count(*) FROM chunks WHERE path='big.md'").fetchone()[0], 0)
-            self.assertEqual(db.execute("SELECT count(*) FROM chunks_fts WHERE path='big.md'").fetchone()[0], 0)
-            self.assertEqual(db.execute("SELECT count(*) FROM chunks_fts WHERE path='keep.md'").fetchone()[0], 3)
             self.assertEqual(
-                db.execute("SELECT count(*) FROM chunks_trigram WHERE path='big.md'").fetchone()[0], 0
+                db.execute("SELECT count(*) FROM chunks WHERE path='big.md'").fetchone()[0], 0
             )
             self.assertEqual(
-                db.execute("SELECT count(*) FROM chunks_trigram WHERE path='keep.md'").fetchone()[0], 3
+                db.execute("SELECT count(*) FROM chunks_fts WHERE path='big.md'").fetchone()[0], 0
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM chunks_fts WHERE path='keep.md'").fetchone()[0], 3
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT count(*) FROM chunks_trigram WHERE path='big.md'"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT count(*) FROM chunks_trigram WHERE path='keep.md'"
+                ).fetchone()[0],
+                3,
             )
 
     def test_reupsert_replaces_fts_rows_without_duplicates(self):
