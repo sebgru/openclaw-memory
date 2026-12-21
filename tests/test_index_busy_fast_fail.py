@@ -23,7 +23,7 @@ class _ExplodingDb:
     """Stand-in for a shared connection that is busy and must not be touched."""
 
     def execute(self, *args, **kwargs):
-        raise AssertionError("Indexer touched the shared connection: %r" % (args[:1],))
+        raise AssertionError(f"Indexer touched the shared connection: {args[:1]!r}")
 
 
 class IndexerConstructorTests(unittest.TestCase):
