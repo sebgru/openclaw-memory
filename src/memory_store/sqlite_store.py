@@ -8,6 +8,10 @@ from pathlib import Path
 
 from .embeddings import hash_embedding
 
+# Max ids per FTS ``DELETE ... WHERE id IN (...)``; stays below SQLite's
+# host-parameter limit (999 on older builds).
+FTS_DELETE_BATCH = 500
+
 
 def _default_read_timeout() -> float:
     try:
@@ -298,10 +302,16 @@ class SQLiteStore:
         ids = [r[0] for r in self.db.execute("SELECT id FROM chunks WHERE path=?", (path,))]
         self.db.execute("DELETE FROM files WHERE path=?", (path,))
         self.db.execute("DELETE FROM chunks WHERE path=?", (path,))
-        for item in ids:
-            self.db.execute("DELETE FROM chunks_fts WHERE id=?", (item,))
+        # ``id`` is UNINDEXED in both FTS tables, so every ``WHERE id=?`` is a
+        # full-table scan.  Deleting per chunk made removing a large file cost
+        # O(chunks_in_file * total_chunks) inside one write transaction; batch
+        # the ids so each FTS table is scanned once per batch instead.
+        for start in range(0, len(ids), FTS_DELETE_BATCH):
+            batch = ids[start : start + FTS_DELETE_BATCH]
+            marks = ",".join("?" * len(batch))
+            self.db.execute(f"DELETE FROM chunks_fts WHERE id IN ({marks})", batch)
             if self.enable_fuzzy:
-                self.db.execute("DELETE FROM chunks_trigram WHERE id=?", (item,))
+                self.db.execute(f"DELETE FROM chunks_trigram WHERE id IN ({marks})", batch)
 
     def chunk_ids(self, path):
         return [row[0] for row in self.db.execute("SELECT id FROM chunks WHERE path=?", (path,))]

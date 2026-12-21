@@ -55,7 +55,12 @@ class Indexer:
         self.include_patterns = tuple(include_patterns)
         self.exclude_patterns = tuple(exclude_patterns)
         self.embed = embed or (lambda text, dimensions=None: hash_embedding(text, store.dimensions))
-        db_path = store.db.execute("PRAGMA database_list").fetchone()[2]
+        # Use the path cached by SQLiteStore: querying the shared connection here
+        # would wait behind a running index transaction, so a second trigger
+        # blocked for the whole write instead of failing fast with 409.
+        db_path = getattr(store, "database_path", None)
+        if db_path is None:  # compatibility with store-like test doubles
+            db_path = store.db.execute("PRAGMA database_list").fetchone()[2]
         self.lock_path = db_path + ".lock" if db_path else str(self.root / ".index.lock")
 
     def scan(self):
