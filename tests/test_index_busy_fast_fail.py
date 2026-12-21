@@ -88,15 +88,13 @@ class BatchedFtsDeleteTests(unittest.TestCase):
                 db.execute("SELECT count(*) FROM chunks_fts WHERE path='keep.md'").fetchone()[0], 3
             )
             self.assertEqual(
-                db.execute(
-                    "SELECT count(*) FROM chunks_trigram WHERE path='big.md'"
-                ).fetchone()[0],
+                db.execute("SELECT count(*) FROM chunks_trigram WHERE path='big.md'").fetchone()[0],
                 0,
             )
             self.assertEqual(
-                db.execute(
-                    "SELECT count(*) FROM chunks_trigram WHERE path='keep.md'"
-                ).fetchone()[0],
+                db.execute("SELECT count(*) FROM chunks_trigram WHERE path='keep.md'").fetchone()[
+                    0
+                ],
                 3,
             )
 
