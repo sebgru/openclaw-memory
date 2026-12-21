@@ -1423,8 +1423,16 @@ class Handler(BaseHTTPRequestHandler):
             integrity = database_availability(
                 archive_store.database_path, archive_store.read_timeout
             )
-            with archive_store._read_connection() as db:
-                archive_status = archive_store.status(db, include_fts_diagnostics=False, quick=True)
+            try:
+                with archive_store._read_connection() as db:
+                    archive_status = archive_store.status(
+                        db, include_fts_diagnostics=False, quick=True
+                    )
+            except sqlite3.OperationalError as exc:
+                # A writer holding the file lock must yield a JSON 503, not a
+                # dropped connection.
+                logger.warning("%s unavailable: %s", parsed.path, exc)
+                return self.send_json(503, {"error": "archive database busy", "detail": str(exc)})
             status = {
                 "status": integrity["status"],
                 "database": integrity,
@@ -1688,6 +1696,8 @@ class Handler(BaseHTTPRequestHandler):
             ).scan()
             logger.info("%s %s", self.path, stats.as_dict())
             return self.send_json(200, stats.as_dict())
+        except IndexBusyError as exc:
+            return self.send_json(409, {"error": str(exc)})
         except (OSError, UnicodeError, ValueError) as exc:
             logger.warning("%s failed: %s", self.path, exc)
             return self.send_json(400, {"error": str(exc)})
