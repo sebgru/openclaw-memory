@@ -403,6 +403,48 @@ def test_reconcile_with_embedder_down_is_503_without_exception_text(http, monkey
     assert SECRET not in raw
 
 
+def test_background_archive_reindex_with_embedder_down_stays_pending(
+    http, root, tmp_path, endpoint, monkeypatch
+):
+    """The 202 background path runs the same Indexer: no hash vectors, chunks pending."""
+    archive = SQLiteStore(str(tmp_path / "archive.db"), DIM)
+    vectors = Vectors()
+    monkeypatch.setattr(server, "ARCHIVE_ROOT", str(root))
+    monkeypatch.setattr(server, "archive_store", archive)
+    monkeypatch.setattr(server, "archive_vector_store", vectors)
+    monkeypatch.setattr(server, "archive_jobs", server.ReindexJobs())
+    try:
+        status, body, raw = call(http, "POST", "/archive/index")
+        assert status == 202 and body["status"] == "running"
+        job = server.archive_jobs.wait()
+        assert job["status"] == "succeeded"
+        counts = job["counts"]
+        assert counts["added"] == 2
+        assert counts["embedder"] == "embedder_unavailable"
+        assert counts["pending_embeddings"] == 3 and counts["backfilled"] == 0
+        # nothing hash-derived in SQLite or the vector store
+        assert null_vectors(archive) == 3 and hash_vectors(archive) == 0
+        assert vectors.points == {}
+        assert archive.pending_count() == 3
+        # status reports the degraded state and the finished job without leaking text
+        status, body, raw = call(http, "GET", "/archive/status")
+        assert status == 200 and SECRET not in raw
+        assert body["embedding"] == {"pending": 3}
+        assert body["reindex"]["status"] == "succeeded"
+        assert body["reindex"]["counts"]["embedder"] == "embedder_unavailable"
+        # once the embedder is back, the next background run backfills the pending chunks
+        endpoint.up = True
+        status, _, _ = call(http, "POST", "/archive/index")
+        assert status == 202
+        job = server.archive_jobs.wait()
+        assert job["status"] == "succeeded"
+        assert (job["counts"]["embedder"], job["counts"]["backfilled"]) == ("ok", 3)
+        assert archive.pending_count() == 0 and null_vectors(archive) == 0
+        assert len(vectors.points) == 3
+    finally:
+        archive.close()
+
+
 # --- mail vector publication -----------------------------------------------------------
 
 
