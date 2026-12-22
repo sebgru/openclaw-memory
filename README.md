@@ -144,7 +144,8 @@ cross-lingual variant was used, and `personal_fact` (`detected`, `reason`, `boos
   when it is this server's job). `GET /archive/status` includes a `reindex` object for the current or last
   job: `job_id`, `status` (`running`, `succeeded`, `failed`), `started_at`, `finished_at`, `error`
   (sanitized, no paths or SQL) and `counts` (`added`, `changed`, `removed`, `unchanged`) once finished; it is
-  `null` before the first run and resets on restart. Existing callers that treat any `2xx` as success
+  `null` before the first run and resets on restart. A missing or unset archive root is validated before the
+  job starts and still returns `400` (`{"error": "archive root does not exist"}`). Existing callers that treat any `2xx` as success
   (for example `curl --fail`) need no change.
 - A locked or busy SQLite database on `POST /index`, `POST /archive/index`, `GET /archive/status` and
   `GET /unified/search` returns a sanitized JSON `503` (`{"error", "retry_after"}`) with a `Retry-After`

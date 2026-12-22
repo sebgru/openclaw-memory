@@ -159,19 +159,45 @@ class BackgroundReindexTests(unittest.TestCase):
         self.assertEqual(payload["reindex"]["status"], "failed")
         self.assertNotIn("secret", json.dumps(payload["reindex"]))
 
-    def test_missing_archive_root_fails_the_job(self):
+    def test_missing_archive_root_returns_400_synchronously(self):
         server.ARCHIVE_ROOT = str(Path(self.tmp.name) / "missing")
-        self.assertEqual(self.request("POST", "/archive/index")[0], 202)
+        status, payload, _ = self.request("POST", "/archive/index")
+        self.assertEqual((status, payload), (400, {"error": "archive root does not exist"}))
+        self.assertNotIn(self.tmp.name, json.dumps(payload))
+        self.assertIsNone(server.archive_jobs.snapshot())
+        self.assertEqual(
+            self.archive_db.index_metadata()["last_index_error"], "archive root does not exist"
+        )
+
+    def test_unset_archive_root_returns_400(self):
+        server.ARCHIVE_ROOT = None
+        status, payload, _ = self.request("POST", "/archive/index")
+        self.assertEqual((status, payload["error"]), (400, "archive root does not exist"))
+        self.assertIsNone(server.archive_jobs.snapshot())
+
+    def test_missing_archive_root_with_locked_db_returns_503(self):
+        server.ARCHIVE_ROOT = str(Path(self.tmp.name) / "missing")
+        error = sqlite3.OperationalError("database is locked: /secret/db")
+        with patch.object(self.archive_db, "set_index_metadata", side_effect=error):
+            status, payload, headers = self.request("POST", "/archive/index")
+        self.assertEqual((status, payload["error"]), (503, "archive database busy"))
+        self.assertEqual(headers["Retry-After"], "5")
+        self.assertNotIn("secret", json.dumps(payload))
+
+    def test_job_failing_after_start_is_reported_by_status(self):
+        blocker = BlockingIndexer(FileNotFoundError("/secret/p"))
+        blocker.release.set()
+        with patch.object(server, "indexer", return_value=blocker):
+            self.assertEqual(self.request("POST", "/archive/index")[0], 202)
         job = server.archive_jobs.wait()
-        self.assertEqual(job["status"], "failed")
-        self.assertEqual(job["error"], "archive root does not exist")
-        self.assertNotIn(self.tmp.name, json.dumps(job))
+        self.assertEqual((job["status"], job["error"]), ("failed", "archive root does not exist"))
 
     def test_failed_job_does_not_block_a_retry(self):
-        server.ARCHIVE_ROOT = str(Path(self.tmp.name) / "missing")
-        self.request("POST", "/archive/index")
+        blocker = BlockingIndexer(RuntimeError("boom"))
+        blocker.release.set()
+        with patch.object(server, "indexer", return_value=blocker):
+            self.request("POST", "/archive/index")
         self.assertEqual(server.archive_jobs.wait()["status"], "failed")
-        server.ARCHIVE_ROOT = str(self.archive_dir)
         self.assertEqual(self.request("POST", "/archive/index")[0], 202)
         self.assertEqual(server.archive_jobs.wait()["status"], "succeeded")
 

@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -1720,6 +1721,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def archive_index(self):
         """Start the archive reindex in the background and answer 202 at once."""
+        assert archive_store is not None  # guarded by do_POST
+        if not ARCHIVE_ROOT or not os.path.isdir(ARCHIVE_ROOT):
+            # Validate synchronously so callers that treat any 2xx as success
+            # still see a misconfigured root as an error (400, as before).
+            logger.warning("/archive/index failed: archive root does not exist")
+            try:
+                archive_store.set_index_metadata(
+                    "last_index_started_at", datetime.now(UTC).isoformat()
+                )
+                archive_store.set_index_metadata("last_index_error", "archive root does not exist")
+            except sqlite3.DatabaseError as exc:
+                return self.send_db_unavailable(exc, "archive database busy")
+            return self.send_json(400, {"error": "archive root does not exist"})
         archive_indexer = indexer(
             ARCHIVE_ROOT, archive_store, archive_vector_store, ("**/*.md",), ()
         )
