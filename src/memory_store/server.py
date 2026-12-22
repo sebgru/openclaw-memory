@@ -28,6 +28,7 @@ from .nimble import reset_status as nimble_reset_status
 from .nimble import settings as nimble_settings
 from .promotion import PromotionError, candidates, promote
 from .qdrant import QdrantStore, point_id
+from .reindex_jobs import ReindexJobs
 from .sqlite_store import SQLiteStore
 
 logger = logging.getLogger("memory_store")
@@ -599,6 +600,10 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
     if hasattr(selected_store, "attach_metadata"):
         results = selected_store.attach_metadata(results)
     return results
+
+
+archive_jobs = ReindexJobs()
+DB_RETRY_AFTER_SECONDS = 5
 
 
 def indexer(root, selected_store, selected_vector_store, includes=("**/*.md",), excludes=()):
@@ -1232,13 +1237,24 @@ def private_fact_log_path(target):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def send_json(self, code, payload):
+    def send_json(self, code, payload, headers=None):
         data = json.dumps(payload).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def send_db_unavailable(self, exc, error="database busy"):
+        """503 + Retry-After for locked/busy SQLite; the raw error stays in the log."""
+        logger.warning("%s unavailable: %s", self.path.split("?", 1)[0], exc)
+        return self.send_json(
+            503,
+            {"error": error, "retry_after": DB_RETRY_AFTER_SECONDS},
+            {"Retry-After": str(DB_RETRY_AFTER_SECONDS)},
+        )
 
     def facts_authorized(self):
         if not FACTS_TOKEN:
@@ -1420,22 +1436,22 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/archive/status":
             if not archive_store:
                 return self.send_json(404, {"error": "archive is not configured"})
-            integrity = database_availability(
-                archive_store.database_path, archive_store.read_timeout
-            )
             try:
+                integrity = database_availability(
+                    archive_store.database_path, archive_store.read_timeout
+                )
                 with archive_store._read_connection() as db:
                     archive_status = archive_store.status(
                         db, include_fts_diagnostics=False, quick=True
                     )
-            except sqlite3.OperationalError as exc:
+            except sqlite3.DatabaseError as exc:
                 # A writer holding the file lock must yield a JSON 503, not a
-                # dropped connection.
-                logger.warning("%s unavailable: %s", parsed.path, exc)
-                return self.send_json(503, {"error": "archive database busy", "detail": str(exc)})
+                # dropped connection or a 500.
+                return self.send_db_unavailable(exc, "archive database busy")
             status = {
                 "status": integrity["status"],
                 "database": integrity,
+                "reindex": archive_jobs.snapshot(),
                 **archive_status,
             }
             if archive_vector_store:
@@ -1548,6 +1564,8 @@ class Handler(BaseHTTPRequestHandler):
                     if profile == "tool" and not debug
                     else unified_search_with_coverage(query, limit, scope, profile, debug=debug)
                 )
+            except sqlite3.DatabaseError as exc:
+                return self.send_db_unavailable(exc)
             except ValueError:
                 logger.warning("invalid unified search configuration")
                 return self.send_json(500, {"error": "invalid unified search configuration"})
@@ -1686,21 +1704,48 @@ class Handler(BaseHTTPRequestHandler):
         is_archive = self.path == "/archive/index"
         if is_archive and not archive_store:
             return self.send_json(404, {"error": "archive is not configured"})
+        if is_archive:
+            return self.archive_index()
         try:
-            stats = indexer(
-                ARCHIVE_ROOT if is_archive else ROOT,
-                archive_store if is_archive else store,
-                archive_vector_store if is_archive else vector_store,
-                ("**/*.md",) if is_archive else INCLUDE_PATTERNS,
-                () if is_archive else EXCLUDE_PATTERNS,
-            ).scan()
+            stats = indexer(ROOT, store, vector_store, INCLUDE_PATTERNS, EXCLUDE_PATTERNS).scan()
             logger.info("%s %s", self.path, stats.as_dict())
             return self.send_json(200, stats.as_dict())
         except IndexBusyError as exc:
             return self.send_json(409, {"error": str(exc)})
+        except sqlite3.DatabaseError as exc:
+            return self.send_db_unavailable(exc)
         except (OSError, UnicodeError, ValueError) as exc:
             logger.warning("%s failed: %s", self.path, exc)
             return self.send_json(400, {"error": str(exc)})
+
+    def archive_index(self):
+        """Start the archive reindex in the background and answer 202 at once."""
+        archive_indexer = indexer(
+            ARCHIVE_ROOT, archive_store, archive_vector_store, ("**/*.md",), ()
+        )
+        try:
+            held = archive_indexer.busy()
+        except sqlite3.DatabaseError as exc:
+            return self.send_db_unavailable(exc, "archive database busy")
+        running = archive_jobs.snapshot()
+        if running and running["status"] != "running":
+            running = None
+        if held and running is None:
+            # Another process (e.g. a CLI run) holds the scan lock.
+            return self.send_json(409, {"error": "index already running"})
+
+        def run():
+            stats = archive_indexer.scan().as_dict()
+            logger.info("/archive/index %s", stats)
+            return stats
+
+        job, started = archive_jobs.start(run)
+        if not started:
+            return self.send_json(409, {"error": "index already running", "job_id": job["job_id"]})
+        return self.send_json(
+            202,
+            {"job_id": job["job_id"], "status": job["status"], "started_at": job["started_at"]},
+        )
 
     def log_request(self, code="-", size="-"):
         # BaseHTTPRequestHandler otherwise logs the complete request/query.

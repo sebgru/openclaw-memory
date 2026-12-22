@@ -137,8 +137,18 @@ cross-lingual variant was used, and `personal_fact` (`detected`, `reason`, `boos
 - `POST /index` scans and incrementally indexes Markdown files; response includes added, changed, removed, and unchanged counts.
   Unchanged files (same content digest) are skipped; each changed chunk is embedded once, outside the SQLite
   write transaction. A trigger that arrives while a run already holds the index lock returns `409` instead of
-  queueing another pass (same for `POST /archive/index`); `GET /archive/status` returns a JSON `503` if the
-  database is briefly locked.
+  queueing another pass.
+- `POST /archive/index` starts the archive scan in a background task and returns `202` immediately with
+  `{job_id, status: "running", started_at}`, so long runs no longer hit caller HTTP timeouts. While a scan is
+  running (or another process holds the scan lock) a new trigger returns `409` (with the running `job_id`
+  when it is this server's job). `GET /archive/status` includes a `reindex` object for the current or last
+  job: `job_id`, `status` (`running`, `succeeded`, `failed`), `started_at`, `finished_at`, `error`
+  (sanitized, no paths or SQL) and `counts` (`added`, `changed`, `removed`, `unchanged`) once finished; it is
+  `null` before the first run and resets on restart. Existing callers that treat any `2xx` as success
+  (for example `curl --fail`) need no change.
+- A locked or busy SQLite database on `POST /index`, `POST /archive/index`, `GET /archive/status` and
+  `GET /unified/search` returns a sanitized JSON `503` (`{"error", "retry_after"}`) with a `Retry-After`
+  header instead of a `500`.
 - `GET /search?q=...&limit=10` returns ranked results combining FTS5 and vector scores.
 - `GET /unified/search?q=...&limit=10&scope=all&profile=tool` searches the main index and,
   when configured, the explicit archive and document indexes. `scope` may be
@@ -405,8 +415,8 @@ To publish a release, bump `version` in `pyproject.toml` on a `chore/release-vX.
 branch, merge that PR to `main`, then tag the merge commit and push the tag:
 
 ```sh
-git tag -a v1.40.2 -m "Release v1.40.2"
-git push origin v1.40.2
+git tag -a v1.41.0 -m "Release v1.41.0"
+git push origin v1.41.0
 ```
 
 ## Development

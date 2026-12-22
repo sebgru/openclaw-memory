@@ -608,7 +608,8 @@ class ApiExtendedTests(unittest.TestCase):
         server.archive_store = archive_db
         server.archive_vector_store = None
         try:
-            self.assertEqual(self.request("POST", "/archive/index")[0], 200)
+            self.assertEqual(self.request("POST", "/archive/index")[0], 202)
+            server.archive_jobs.wait()
             status, body = self.request("GET", "/archive/search?q=historical")
             self.assertEqual(status, 200)
             self.assertEqual(body["results"][0]["path"], "old.md")
