@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 from memory_store import server
 from memory_store.chunker import chunk_markdown
-from memory_store.embeddings import EmbeddingClient, hash_embedding
+from memory_store.embeddings import EmbedderUnavailable, EmbeddingClient, hash_embedding
 from memory_store.indexer import Indexer
 from memory_store.qdrant import QdrantStore, point_id
 from memory_store.sqlite_store import SQLiteStore
@@ -82,16 +82,17 @@ class EmbeddingClientTests(unittest.TestCase):
         ):
             self.assertEqual(client.embed("hi"), [0, 1, 0, 0])
 
-    def test_dimension_mismatch_falls_back_to_hash(self):
+    def test_dimension_mismatch_raises_instead_of_hash_fallback(self):
         client = EmbeddingClient("http://embed", dimensions=8)
-        with patch(
-            "memory_store.embeddings.urlopen",
-            lambda req, timeout: FakeResponse({"data": [{"embedding": [1, 0]}]}),
+        client.RETRY_BACKOFF = 0
+        with (
+            patch(
+                "memory_store.embeddings.urlopen",
+                lambda req, timeout: FakeResponse({"data": [{"embedding": [1, 0]}]}),
+            ),
+            self.assertRaises(EmbedderUnavailable),
         ):
-            result = client.embed("hi")
-        # Dimension mismatch triggers fallback to hash_embedding
-        self.assertEqual(len(result), 8)
-        self.assertEqual(result, hash_embedding("hi", 8))
+            client.embed("hi")
 
     def test_request_body_shape(self):
         client = EmbeddingClient("http://embed/api", model="m1", dimensions=4, timeout=3)

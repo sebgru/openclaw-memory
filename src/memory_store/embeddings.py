@@ -46,15 +46,14 @@ class EmbeddingClient:
         self.url, self.model, self.dimensions, self.timeout = url, model, dimensions, timeout
 
     def embed(self, text):
-        """Embed for indexing; falls back to hash vectors if the endpoint is down."""
-        try:
-            return self.embed_query(text)
-        except EmbedderUnavailable:
-            logger.warning("using hash embedding fallback for indexing")
-            if self.dimensions < 8:
-                # hash_embedding requires dimensions >= 8; use simple deterministic fallback.
-                return self._simple_fallback(text)
-            return hash_embedding(text, self.dimensions)
+        """Embed for indexing.
+
+        Identical to ``embed_query``: with an endpoint configured, failure raises
+        ``EmbedderUnavailable`` rather than returning hash vectors, which would be stored
+        next to real embeddings in a different vector space. Index callers catch it and
+        leave the chunk pending (see ``memory_store.pending``).
+        """
+        return self.embed_query(text)
 
     def embed_query(self, text):
         """Embed a search query, never substituting hash vectors for a configured endpoint.
@@ -84,17 +83,6 @@ class EmbeddingClient:
                     time.sleep(delay)
         logger.warning("embedding service unavailable after %d attempts", self.MAX_RETRIES)
         raise EmbedderUnavailable("embedding service unavailable")
-
-    def _simple_fallback(self, text):
-        """Deterministic fallback for dimensions < 8 (hash_embedding minimum)."""
-        digest = hashlib.blake2b(text.encode(), digest_size=16).digest()
-        vector = [0.0] * self.dimensions
-        for i in range(0, min(16, self.dimensions * 2), 2):
-            vector[i // 2 % self.dimensions] += (
-                int.from_bytes(digest[i : i + 2], "big", signed=True) / 32768.0
-            )
-        norm = math.sqrt(sum(v * v for v in vector)) or 1.0
-        return [v / norm for v in vector]
 
     def _fetch(self, text):
         request = Request(

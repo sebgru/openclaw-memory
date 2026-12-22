@@ -52,9 +52,13 @@ def _publish_vectors(store, vectors, embed):
         rows = store.db.execute(
             "SELECT id, path, heading, body, line FROM chunks WHERE path=?", (path,)
         ).fetchall()
+        # Embed before touching Qdrant: with the embedder down this raises
+        # ``EmbedderUnavailable`` while the old points are still in place and the
+        # queue entry is kept for the next run.
+        embedded = {f"{row[2]} {row[3]}": embed(f"{row[2]} {row[3]}") for row in rows}
         vectors.ensure_collection()
         vectors.delete_file(path)
-        vectors.upsert([tuple(row) for row in rows], embed)
+        vectors.upsert([tuple(row) for row in rows], lambda text, _e=embedded: _e[text])
         with store.db:
             store.db.execute("DELETE FROM mail_vector_pending WHERE path=?", (path,))
 

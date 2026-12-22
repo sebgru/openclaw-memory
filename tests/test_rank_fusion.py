@@ -75,7 +75,7 @@ class RankFusionTests(unittest.TestCase):
         self.assertEqual(tier_prior(hit("future", "archive", doc_date="2099-01-01"), today), 2)
 
     def test_embedding_fallback_logs_no_query_or_exception_content(self):
-        from memory_store.embeddings import EmbeddingClient
+        from memory_store.embeddings import EmbedderUnavailable, EmbeddingClient
 
         client = EmbeddingClient("http://localhost", dimensions=8)
         with (
@@ -83,7 +83,8 @@ class RankFusionTests(unittest.TestCase):
             patch("memory_store.embeddings.time.sleep"),
             self.assertLogs("memory_store.embeddings", level="WARNING") as logs,
         ):
-            client.embed("synthetic_secret")
+            with self.assertRaises(EmbedderUnavailable):
+                client.embed("synthetic_secret")
         self.assertNotIn("synthetic_secret", "\n".join(logs.output))
 
     def test_copy_path_patterns_and_no_overbroad_normalization(self):

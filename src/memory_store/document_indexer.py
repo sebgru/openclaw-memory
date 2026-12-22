@@ -18,6 +18,13 @@ from .doc_metadata import (
     ocr_quality,
 )
 from .indexer import IndexBusyError
+from .pending import (
+    EMBEDDER_OK,
+    ScanEmbedder,
+    backfill_pending,
+    embedding_fields,
+    finish_stats,
+)
 
 logger = logging.getLogger("memory_store.documents")
 
@@ -37,9 +44,17 @@ class DocumentScanStats:
     unchanged: int = 0
     errors: int = 0
     pending: int = 0
+    # Embedding outcome; ``pending`` above counts files, these count chunks. Only reported
+    # when degraded or backfilling (see pending.py).
+    embedder: str = EMBEDDER_OK
+    pending_embeddings: int = 0
+    backfilled: int = 0
 
     def as_dict(self):
-        return asdict(self)
+        data = asdict(self)
+        for key in ("embedder", "pending_embeddings", "backfilled"):
+            del data[key]
+        return {**data, **embedding_fields(self)}
 
 
 class DocumentIndexer:
@@ -218,6 +233,7 @@ class DocumentIndexer:
 
     def _scan(self, max_files, reindex=False):
         stats = DocumentScanStats()
+        embedder = ScanEmbedder(self.embed)
         discovered = {}
         failures = {}
         profiles = self._profiles() if reindex else {}
@@ -314,7 +330,8 @@ class DocumentIndexer:
                 for number, chunk in enumerate(chunk_markdown(content, self.chunk_size)):
                     chunk_id = hashlib.sha256(f"{rel}\0{number}\0{chunk.text}".encode()).hexdigest()
                     embed_text = f"{chunk.heading} {chunk.text}"
-                    vector = self.embed(f"{header}\n{embed_text}" if header else embed_text)
+                    # ``None`` when the embedder is unavailable: stored as a pending chunk.
+                    vector = embedder(f"{header}\n{embed_text}" if header else embed_text)
                     chunks.append((chunk_id, chunk.heading, chunk.text, chunk.start_line, vector))
                     chunk_metadata[chunk_id] = {
                         "doc_date": meta.doc_date,
@@ -327,6 +344,7 @@ class DocumentIndexer:
                     records = [
                         (cid, rel, heading, body, line, vector)
                         for cid, heading, body, line, vector in chunks
+                        if vector is not None
                     ]
                     self.vector_store.upsert_precomputed(records)
                 try:
@@ -365,7 +383,13 @@ class DocumentIndexer:
                     error=str(exc),
                 )
                 stats.errors += 1
+        backfilled = backfill_pending(self.store, embedder, self._publish_backfill)
+        finish_stats(stats, self.store, embedder, backfilled)
         return stats
+
+    def _publish_backfill(self, rows):
+        if self.vector_store:
+            self.vector_store.upsert_precomputed(rows)
 
     def errors(self, limit=100):
         """Return structured details for files that failed indexing.

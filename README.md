@@ -176,8 +176,9 @@ cross-lingual variant was used, and `personal_fact` (`detected`, `reason`, `boos
   also reads `<source>: semantic search unavailable (embedder unavailable), lexical (FTS) fallback used`.
   `/search`, `/archive/search` and `/documents/search` add the same `degraded`,
   `degraded_reasons` and `warnings` fields (only when degraded; healthy payloads
-  are unchanged). Indexing still falls back to hash vectors when the embedder is
-  down. With no `EMBEDDING_URL`, the hash embedder is the configured one and is not
+  are unchanged). Indexing no longer falls back to hash vectors when the embedder
+  is down: see [Indexing while the embedder is down](#indexing-while-the-embedder-is-down).
+  With no `EMBEDDING_URL`, the hash embedder is the configured one and is not
   reported as degraded. An unconfigured source selected by `scope`
   also adds `<source>: not configured`, so clients that ignore `coverage`
   still see the gap. Clients that ignore unknown fields are unaffected.
@@ -282,10 +283,11 @@ vector write fails:
   constructor argument) instead of one oversized request, so a corpus with
   thousands of chunks no longer exceeds Qdrant's request-size limit.
 - **Validated embeddings with retry.** `EmbeddingClient.embed` rejects vectors
-  with the wrong dimension count or non-finite (`NaN`/`Inf`) values, retries the
-  embedding service up to three times with exponential backoff, and falls back
-  to the deterministic hash embedding when every attempt fails so indexing still
-  completes during an embedding outage.
+  with the wrong dimension count or non-finite (`NaN`/`Inf`) values and retries the
+  embedding service up to three times with exponential backoff. When every attempt
+  fails it raises `EmbedderUnavailable` (it no longer substitutes hash vectors);
+  index runs then leave the chunks pending, see
+  [Indexing while the embedder is down](#indexing-while-the-embedder-is-down).
 - **Serialized SQLite writes.** Every `SQLiteStore` mutation
   (`set_index_metadata`, `upsert_file`, `upsert_file_precomputed`,
   `delete_file`) runs under a single re-entrant lock (`SQLiteStore.write_lock`)
@@ -306,6 +308,40 @@ unchanged, so a transient failure after a successful index cannot leave
 `files_with_errors` reporting that file forever. State rows whose path is no
 longer on disk and was never indexed are purged during the same scan, so a
 deleted or renamed file cannot pin `files_with_errors` above zero either.
+
+## Indexing while the embedder is down
+
+With `EMBEDDING_URL` set, hash vectors share no vector space with the real
+embeddings, so indexing never writes them into a real vector collection. When
+embedding fails (`/index`, `/archive/index`, `/documents/index`, and the mail
+index build):
+
+1. `EmbeddingClient` retries each text up to three times with short exponential
+   backoff (0.5 s, 1 s). After the first exhausted retry cycle the run stops
+   calling the endpoint, so a dead embedder costs one cycle per run, not one per chunk.
+2. The affected chunks are still written to SQLite and the FTS indexes (lexical
+   search keeps working) with a NULL vector, and are recorded in the
+   `pending_embeddings` table together with the exact text to embed (including the
+   documents context header). Nothing is sent to Qdrant for them. The file digest is
+   recorded as usual, so unchanged files are not re-chunked.
+3. Every later index run first re-embeds up to `BACKFILL_BATCH` (256) pending chunks,
+   writes them to Qdrant, and only then stores the vector in SQLite and clears the
+   marker. If the vector store write fails, the chunks stay pending.
+   Re-indexing or deleting a file drops its pending rows.
+
+Reporting uses fixed tokens, never exception text. Index responses are unchanged when
+healthy; when degraded or backfilling they add `embedder` (`ok` or
+`embedder_unavailable`), `pending_embeddings` (chunks still waiting) and `backfilled`
+(chunks embedded by this run). `/status`, `/documents/status` and `/archive/status`
+report `embedding.pending`, and `index.embedder_state` records the last run's outcome.
+`/reconcile` returns `503 {"error": "embedder_unavailable"}` instead of reconciling with
+substitute vectors. The mail index build's vector publish step raises
+`EmbedderUnavailable` and is retried by the next run (its queue is kept).
+
+Limits: a pending chunk has no dense vector until the embedder returns, so it is found
+by lexical search only; the backfill runs as part of the next index trigger (there is no
+separate timer); and with no `EMBEDDING_URL` the hash embedder stays the configured
+embedder and nothing changes.
 
 ## Chunker version and re-chunking
 
@@ -426,8 +462,8 @@ To publish a release, bump `version` in `pyproject.toml` on a `chore/release-vX.
 branch, merge that PR to `main`, then tag the merge commit and push the tag:
 
 ```sh
-git tag -a v1.43.0 -m "Release v1.43.0"
-git push origin v1.43.0
+git tag -a v1.44.0 -m "Release v1.44.0"
+git push origin v1.44.0
 ```
 
 ## Development

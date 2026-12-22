@@ -19,7 +19,12 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 from memory_store.document_indexer import DocumentIndexer
-from memory_store.embeddings import EmbeddingClient, hash_embedding, validate_vector
+from memory_store.embeddings import (
+    EmbedderUnavailable,
+    EmbeddingClient,
+    hash_embedding,
+    validate_vector,
+)
 from memory_store.qdrant import QdrantStore
 from memory_store.sqlite_store import SQLiteStore
 
@@ -179,8 +184,8 @@ class EmbeddingRetryTests(unittest.TestCase):
         self.assertEqual(result, [1, 0, 0, 0])
         self.assertEqual(call_count["n"], 3)
 
-    def test_persistent_failure_falls_back_to_hash(self):
-        """All remote attempts fail → deterministic hash embedding."""
+    def test_persistent_failure_raises_without_hash_fallback(self):
+        """All remote attempts fail -> EmbedderUnavailable, never a hash vector."""
         from urllib.error import URLError
 
         def always_fail(req, timeout):
@@ -189,73 +194,29 @@ class EmbeddingRetryTests(unittest.TestCase):
         client = EmbeddingClient("http://embed", dimensions=64, timeout=1)
         client.RETRY_BACKOFF = 0.01
         with patch("memory_store.embeddings.urlopen", always_fail):
-            result = client.embed("fallback text")
+            with self.assertRaises(EmbedderUnavailable):
+                client.embed("fallback text")
 
-        expected = hash_embedding("fallback text", 64)
-        self.assertEqual(result, expected)
-
-    def test_nan_vector_falls_back_to_hash(self):
-        """Embedding service returns NaN → validation catches it → fallback."""
-
-        def bad_nan(req, timeout):
-            return FakeQdrantResponse({"data": [{"embedding": [float("nan")] * 8}]})
-
-        client = EmbeddingClient("http://embed", dimensions=8, timeout=1)
-        client.RETRY_BACKOFF = 0.01
-        with patch("memory_store.embeddings.urlopen", bad_nan):
-            result = client.embed("nan text")
-
-        self.assertEqual(result, hash_embedding("nan text", 8))
-        for v in result:
-            self.assertTrue(math.isfinite(v))
-
-    def test_inf_vector_falls_back_to_hash(self):
-        def bad_inf(req, timeout):
-            return FakeQdrantResponse({"data": [{"embedding": [float("inf")] + [0] * 7}]})
-
-        client = EmbeddingClient("http://embed", dimensions=8, timeout=1)
-        client.RETRY_BACKOFF = 0.01
-        with patch("memory_store.embeddings.urlopen", bad_inf):
-            result = client.embed("inf text")
-
-        self.assertEqual(result, hash_embedding("inf text", 8))
-
-    def test_dimension_mismatch_falls_back(self):
-        def wrong_dim(req, timeout):
-            return FakeQdrantResponse({"data": [{"embedding": [1, 0]}]})
-
-        client = EmbeddingClient("http://embed", dimensions=8, timeout=1)
-        client.RETRY_BACKOFF = 0.01
-        with patch("memory_store.embeddings.urlopen", wrong_dim):
-            result = client.embed("dim mismatch")
-
-        self.assertEqual(len(result), 8)
-        self.assertEqual(result, hash_embedding("dim mismatch", 8))
+    def test_invalid_vectors_raise_without_hash_fallback(self):
+        """NaN, Inf and wrong-sized vectors fail validation on every attempt."""
+        bad = {
+            "nan": [float("nan")] * 8,
+            "inf": [float("inf")] + [0] * 7,
+            "dim": [1, 0],
+        }
+        for name, vector in bad.items():
+            with self.subTest(name):
+                client = EmbeddingClient("http://embed", dimensions=8, timeout=1)
+                client.RETRY_BACKOFF = 0.01
+                response = FakeQdrantResponse({"data": [{"embedding": vector}]})
+                with patch("memory_store.embeddings.urlopen", lambda req, timeout, r=response: r):
+                    with self.assertRaises(EmbedderUnavailable):
+                        client.embed(name)
 
     def test_no_url_skips_remote(self):
         client = EmbeddingClient(None, dimensions=8)
         result = client.embed("local only")
         self.assertEqual(result, hash_embedding("local only", 8))
-
-    def test_small_dimensions_fallback(self):
-        """When dimensions < 8, hash_embedding can't be used; _simple_fallback kicks in."""
-        from urllib.error import URLError
-
-        def always_fail(req, timeout):
-            raise URLError("down")
-
-        client = EmbeddingClient("http://embed", dimensions=4, timeout=1)
-        client.RETRY_BACKOFF = 0.01
-        with patch("memory_store.embeddings.urlopen", always_fail):
-            result = client.embed("small dim text")
-
-        self.assertEqual(len(result), 4)
-        for v in result:
-            self.assertTrue(math.isfinite(v))
-        # Deterministic: same input → same output
-        with patch("memory_store.embeddings.urlopen", always_fail):
-            result2 = client.embed("small dim text")
-        self.assertEqual(result, result2)
 
 
 # ── Fix 3: SQLite explicit transactions ──────────────────────────────────────

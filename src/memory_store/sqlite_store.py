@@ -159,6 +159,7 @@ class SQLiteStore:
         CREATE TABLE IF NOT EXISTS chunks(id TEXT PRIMARY KEY, path TEXT NOT NULL, heading TEXT, body TEXT NOT NULL, line INTEGER, vector BLOB);
         CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(id UNINDEXED, path, heading, body);
         CREATE TABLE IF NOT EXISTS index_metadata(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS pending_embeddings(id TEXT PRIMARY KEY, text TEXT NOT NULL);
         """)
         if self.enable_fuzzy:
             self._ensure_trigram_index()
@@ -250,19 +251,29 @@ class SQLiteStore:
         ``ocr_quality``/``language`` (stored when ``doc_metadata`` is enabled) and an
         optional ``header`` that is indexed in the FTS ``heading`` column only; the
         stored ``chunks`` row (what search returns) is never altered by it.
+
+        A chunk whose vector is ``None`` (the embedder was unavailable) is stored with a
+        NULL vector, its full FTS rows, and a ``pending_embeddings`` row holding the exact
+        text to embed later; see ``pending_embeddings``/``complete_embeddings``.
         """
         metadata = metadata or {}
         with self._write_lock, self.db:
             self._delete_file_no_commit(path)
             self.db.execute("INSERT INTO files VALUES (?,?)", (path, digest))
             for chunk_id, heading, body, line, vector in chunks:
-                self._insert_chunk(
-                    chunk_id, path, heading, body, line, vector, metadata.get(chunk_id)
-                )
+                meta = metadata.get(chunk_id)
+                self._insert_chunk(chunk_id, path, heading, body, line, vector, meta)
+                if vector is None:
+                    header = (meta or {}).get("header")
+                    text = f"{heading} {body}"
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO pending_embeddings VALUES (?,?)",
+                        (chunk_id, f"{header}\n{text}" if header else text),
+                    )
 
     def _insert_chunk(self, chunk_id, path, heading, body, line, vector, meta=None):
         """Insert one chunk row plus its FTS rows; the caller owns the transaction."""
-        vec = ",".join(map(str, vector))
+        vec = None if vector is None else ",".join(map(str, vector))
         meta = meta or {}
         if self.doc_metadata:
             self.db.execute(
@@ -309,9 +320,34 @@ class SQLiteStore:
         for start in range(0, len(ids), FTS_DELETE_BATCH):
             batch = ids[start : start + FTS_DELETE_BATCH]
             marks = ",".join("?" * len(batch))
+            self.db.execute(f"DELETE FROM pending_embeddings WHERE id IN ({marks})", batch)
             self.db.execute(f"DELETE FROM chunks_fts WHERE id IN ({marks})", batch)
             if self.enable_fuzzy:
                 self.db.execute(f"DELETE FROM chunks_trigram WHERE id IN ({marks})", batch)
+
+    def pending_embeddings(self, limit):
+        """Up to ``limit`` chunks still waiting for a real embedding, oldest ids first."""
+        rows = self.db.execute(
+            "SELECT c.id, c.path, c.heading, c.body, c.line, p.text FROM pending_embeddings p "
+            "JOIN chunks c ON c.id=p.id ORDER BY c.id LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            {"id": r[0], "path": r[1], "heading": r[2], "body": r[3], "line": r[4], "text": r[5]}
+            for r in rows
+        ]
+
+    def pending_count(self, db=None):
+        return (db or self.db).execute("SELECT count(*) FROM pending_embeddings").fetchone()[0]
+
+    def complete_embeddings(self, items):
+        """Store ``(chunk_id, vector)`` results and clear their pending markers atomically."""
+        with self._write_lock, self.db:
+            for chunk_id, vector in items:
+                self.db.execute(
+                    "UPDATE chunks SET vector=? WHERE id=?", (",".join(map(str, vector)), chunk_id)
+                )
+                self.db.execute("DELETE FROM pending_embeddings WHERE id=?", (chunk_id,))
 
     def chunk_ids(self, path):
         return [row[0] for row in self.db.execute("SELECT id FROM chunks WHERE path=?", (path,))]
@@ -501,7 +537,7 @@ class SQLiteStore:
 
     def vector(self, chunk_id):
         row = self.db.execute("SELECT vector FROM chunks WHERE id=?", (chunk_id,)).fetchone()
-        return [float(x) for x in row[0].split(",")] if row else None
+        return [float(x) for x in row[0].split(",")] if row and row[0] else None
 
     def status(self, db=None, include_fts_diagnostics=True, quick=False):
         """Return index counts; pass a ``_read_connection()`` handle to avoid the shared one."""
@@ -548,6 +584,9 @@ class SQLiteStore:
             # chunks and useful for backward-compatible status reporting.
             "files": db.execute("SELECT count(*) FROM files").fetchone()[0],
             "chunks": chunk_count,
+            # Chunks stored without a vector because the embedder was down; they are
+            # lexically searchable and embedded by the next index run.
+            "embedding": {"pending": self.pending_count(db)},
             "lexicalIndex": lexical_index,
             "index": {**metadata, "age_seconds": age},
         }

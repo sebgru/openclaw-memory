@@ -8,6 +8,13 @@ from pathlib import Path
 
 from .chunker import CHUNKER_VERSION, chunk_markdown
 from .embeddings import hash_embedding
+from .pending import (
+    EMBEDDER_OK,
+    ScanEmbedder,
+    backfill_pending,
+    embedding_fields,
+    finish_stats,
+)
 
 logger = logging.getLogger("memory_store.indexer")
 
@@ -22,9 +29,16 @@ class ScanStats:
     changed: int = 0
     removed: int = 0
     unchanged: int = 0
+    # Embedding outcome; only reported when degraded or backfilling (see pending.py).
+    embedder: str = EMBEDDER_OK
+    pending_embeddings: int = 0
+    backfilled: int = 0
 
     def as_dict(self):
-        return asdict(self)
+        data = asdict(self)
+        for key in ("embedder", "pending_embeddings", "backfilled"):
+            del data[key]
+        return {**data, **embedding_fields(self)}
 
 
 def file_digest(content: str) -> str:
@@ -101,6 +115,7 @@ class Indexer:
 
     def _scan(self):
         stats, seen = ScanStats(), set()
+        embedder = ScanEmbedder(self.embed)
         candidates = {
             path
             for pattern in self.include_patterns
@@ -133,11 +148,13 @@ class Indexer:
             # only inserts precomputed rows, so readers (status/search) are not
             # locked out for the duration of remote embedding calls, and the
             # vector store reuses the same vectors instead of re-embedding.
+            # A ``None`` vector (embedder unavailable after its bounded retries) is stored
+            # as a pending chunk: FTS rows exist, no vector is written anywhere.
             vectors = {}
             for _cid, heading, body, _line in chunks:
                 text = f"{heading} {body}"
                 if text not in vectors:
-                    vectors[text] = self.embed(text)
+                    vectors[text] = embedder(text)
             self.store.upsert_file_precomputed(
                 rel,
                 digest,
@@ -150,7 +167,11 @@ class Indexer:
                 if old:
                     self.vector_store.delete_file(rel)
                 self.vector_store.upsert(
-                    [(cid, rel, heading, body, line) for cid, heading, body, line in chunks],
+                    [
+                        (cid, rel, heading, body, line)
+                        for cid, heading, body, line in chunks
+                        if vectors[f"{heading} {body}"] is not None
+                    ],
                     lambda text, *_args, _vectors=vectors, **_kwargs: _vectors[text],
                 )
             if old is None:
@@ -166,4 +187,13 @@ class Indexer:
                     self.vector_store.delete_file(rel)
                 stats.removed += 1
                 logger.info("removed: %s", rel)
+        backfilled = backfill_pending(self.store, embedder, self._publish_backfill)
+        finish_stats(stats, self.store, embedder, backfilled)
         return stats
+
+    def _publish_backfill(self, rows):
+        if self.vector_store:
+            by_text = {f"{r[2]} {r[3]}": r[5] for r in rows}
+            self.vector_store.upsert(
+                [r[:5] for r in rows], lambda text, *_args, **_kwargs: by_text[text]
+            )
