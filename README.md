@@ -68,6 +68,8 @@ For a tiered memory layout, including a separate historical session archive and 
 | `PROMPT_ARTIFACT_QUOTA` | `1` | Maximum artifact results in the prompt profile |
 | `PROMPT_SESSION_QUOTA` | `2` | Maximum live-session results in the prompt profile |
 | `PROMPT_ARCHIVE_QUOTA` | `1` | Maximum archive results in the prompt profile |
+| `AUDIENCE_DEFAULT` | `private` | Audience applied when a request omits `audience`. Keep `private` until every caller sends `audience`, then set `group` (safe default). Unrecognised values fail closed to `group` |
+| `AUDIENCE_MAX_FETCH` | `5000` | Maximum candidates one lane over-fetches to compensate for audience-excluded rows |
 | `NIMBLE_RERANK_URL` | unset | Optional local Ollama base URL; enables Nimble only for `localhost`, loopback, `ollama-coder`, or `ollama-rerank` over HTTP. The service appends `/v1/systemone`. Unset/invalid values leave baseline ranking unchanged. |
 | `NIMBLE_RERANK_TIMEOUT` | `3.0` | Nimble scoring budget per query in seconds (clamped to 0.05–4). This bounds the intended scoring budget, not total `/unified/search` latency; retrieval time and slow socket operations can add time beyond it |
 | `NIMBLE_RERANK_EXACT_TRANSCRIPTS` | `false` | Exact-match rows from session archives join the rerank pool instead of staying pinned above it; exact-match rows from other sources stay pinned. Off: unchanged |
@@ -158,6 +160,20 @@ cross-lingual variant was used, and `personal_fact` (`detected`, `reason`, `boos
   lexical/semantic score contributions. If one selected backend fails, the
   response remains successful with a `warnings` array describing the partial
   result set.
+- **Audience filter (`audience=private|group`).** `/unified/search`, `/search`, `/archive/search` and
+  `/documents/search` accept `audience`. The filter runs on lane candidates *before* ranking and the
+  result limit (lanes are over-fetched, bounded by `AUDIENCE_MAX_FETCH`, default 5000), so excluded rows
+  never starve the delivered results. An archive transcript is a group transcript when its path (the
+  session key, e.g. `agent:main:telegram:group:<id>-1.md`) has a `group` or `channel` segment.
+  - `private`: everything except group/channel session transcripts.
+  - `group`: only archive rows from group/channel sessions. Private session transcripts, unknown
+    path shapes, main workspace memory, personal documents, mail and fact lookups (`fact_*`) are
+    excluded (`main`/`documents`/`mail` report `not_searched` with a warning). Strict by design; any
+    unclear shape fails closed. Note a group audience may see transcripts of *any* group/channel
+    session, not only its own.
+  - Omitted `audience` uses `AUDIENCE_DEFAULT` (`private` by default for backward compatibility with
+    adapters that do not send `audience`; any unrecognised value fails closed to `group`). Switch it to
+    `group` once every caller sends an explicit audience. An invalid `audience` returns `400`.
 - `/unified/search` also returns a `coverage` object with `main`, `archive`
   and `documents` keys, each `searched` (the backend ran without error),
   `unavailable` (selected by `scope` but not configured, or the backend
@@ -464,8 +480,8 @@ To publish a release, bump `version` in `pyproject.toml` on a `chore/release-vX.
 branch, merge that PR to `main`, then tag the merge commit and push the tag:
 
 ```sh
-git tag -a v1.44.0 -m "Release v1.44.0"
-git push origin v1.44.0
+git tag -a v1.45.0 -m "Release v1.45.0"
+git push origin v1.45.0
 ```
 
 ## Development

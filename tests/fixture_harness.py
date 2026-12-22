@@ -152,9 +152,21 @@ class ScratchService:
             "mail": s.mail_store,
         }
 
-    def search(self, query, *, scope="all", limit=100, profile="tool", debug=True, timeout=30):
+    def search(
+        self,
+        query,
+        *,
+        scope="all",
+        limit=100,
+        profile="tool",
+        debug=True,
+        timeout=30,
+        audience=None,
+    ):
         """GET /unified/search; returns ``(payload, latency_seconds)`` (payload has ``error``)."""
         params = {"q": query, "limit": limit, "scope": scope, "profile": profile}
+        if audience is not None:
+            params["audience"] = audience
         if debug:
             params["debug"] = "1"
         request = urllib.request.Request(
