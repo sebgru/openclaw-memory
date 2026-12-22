@@ -463,7 +463,7 @@ class ApiExtendedTests(unittest.TestCase):
         ]
         with (
             patch.object(server.store, "search", return_value=lexical),
-            patch.object(server.embedder, "embed", return_value=[0.0] * 128),
+            patch.object(server.embedder, "embed_query", return_value=[0.0] * 128),
             patch.object(server, "vector_store") as mock_vector,
         ):
             mock_vector.search.return_value = semantic
@@ -495,7 +495,7 @@ class ApiExtendedTests(unittest.TestCase):
         ]
         with (
             patch.object(server.store, "search", return_value=lexical),
-            patch.object(server.embedder, "embed", return_value=[0.0] * 128),
+            patch.object(server.embedder, "embed_query", return_value=[0.0] * 128),
             patch.object(server, "vector_store") as mock_vector,
         ):
             mock_vector.search.return_value = semantic
@@ -623,7 +623,7 @@ class ApiExtendedTests(unittest.TestCase):
     def test_semantic_failure_falls_back_to_lexical(self):
         with (
             patch.object(server.store, "search", return_value=[{"id": "a", "score": 1.0}]),
-            patch.object(server.embedder, "embed", side_effect=RuntimeError("offline")),
+            patch.object(server.embedder, "embed_query", side_effect=RuntimeError("offline")),
             patch.object(server, "vector_store", object()),
         ):
             results = server.hybrid_search("query", 5)

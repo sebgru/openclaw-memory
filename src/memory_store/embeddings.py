@@ -32,6 +32,10 @@ def validate_vector(vector: list[float], dimensions: int) -> None:
             raise ValueError(f"embedding contains non-finite value at index {i}: {v!r}")
 
 
+class EmbedderUnavailable(RuntimeError):
+    """The configured embedding endpoint could not produce a valid vector."""
+
+
 class EmbeddingClient:
     """OpenAI-compatible embedding endpoint, with an offline deterministic fallback."""
 
@@ -42,6 +46,24 @@ class EmbeddingClient:
         self.url, self.model, self.dimensions, self.timeout = url, model, dimensions, timeout
 
     def embed(self, text):
+        """Embed for indexing; falls back to hash vectors if the endpoint is down."""
+        try:
+            return self.embed_query(text)
+        except EmbedderUnavailable:
+            logger.warning("using hash embedding fallback for indexing")
+            if self.dimensions < 8:
+                # hash_embedding requires dimensions >= 8; use simple deterministic fallback.
+                return self._simple_fallback(text)
+            return hash_embedding(text, self.dimensions)
+
+    def embed_query(self, text):
+        """Embed a search query, never substituting hash vectors for a configured endpoint.
+
+        With no ``url`` the hash embedding is the configured (offline) embedder and is
+        returned as is. When a ``url`` is configured but every attempt fails, raise
+        ``EmbedderUnavailable`` so callers can drop the dense lane instead of mixing hash
+        vectors into a ranking against real embeddings.
+        """
         if not self.url:
             return hash_embedding(text, self.dimensions)
         for attempt in range(self.MAX_RETRIES):
@@ -60,15 +82,8 @@ class EmbeddingClient:
                         delay,
                     )
                     time.sleep(delay)
-        # All remote attempts failed; fall back to deterministic hash embedding.
-        logger.warning(
-            "embedding service unavailable after %d attempts; using hash fallback",
-            self.MAX_RETRIES,
-        )
-        if self.dimensions < 8:
-            # hash_embedding requires dimensions >= 8; use simple deterministic fallback.
-            return self._simple_fallback(text)
-        return hash_embedding(text, self.dimensions)
+        logger.warning("embedding service unavailable after %d attempts", self.MAX_RETRIES)
+        raise EmbedderUnavailable("embedding service unavailable")
 
     def _simple_fallback(self, text):
         """Deterministic fallback for dimensions < 8 (hash_embedding minimum)."""

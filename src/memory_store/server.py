@@ -372,6 +372,16 @@ PROMPT_SOURCE_QUOTAS = {
 # search selects rank-only scoring and reports lexical-only fallback.
 _search_state = threading.local()
 
+# Sanitized reasons reported next to ``lexical_fallback`` (fixed tokens only).
+REASON_EMBEDDER = "embedder_unavailable"
+REASON_VECTOR_BACKEND = "vector_backend_unavailable"
+
+
+def _fallback_warning(name, reason):
+    if reason == REASON_EMBEDDER:
+        return f"{name}: semantic search unavailable (embedder unavailable), lexical (FTS) fallback used"
+    return f"{name}: semantic search unavailable, lexical (FTS) fallback used"
+
 
 def _current_mail_vectors(selected_store, hits):
     """Reject removed/replaced chunks, even while remote deletion is failing.
@@ -413,6 +423,7 @@ def fusion_mode():
 
 def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFAULT_VECTOR):
     _search_state.lexical_fallback = False
+    _search_state.fallback_reason = None
     rank_fusion = getattr(_search_state, "rank_fusion", None)
     if rank_fusion is None:
         rank_fusion = fusion_mode() == "rrf"
@@ -422,17 +433,25 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
     )
 
     def semantic_lane():
+        """Return ``(rows, reason)``; ``reason`` is a fixed token, never exception text."""
+        if not selected_vector_store:
+            return [], None
         try:
-            return (
-                selected_vector_store.search(embedder.embed(query), limit * 3)
-                if selected_vector_store
-                else []
-            ), False
+            vector = embedder.embed_query(query)
+        except Exception as exc:
+            # Never rank against hash vectors substituted for a real embedder: treat the
+            # dense lane as unavailable, exactly like a down vector backend.
+            logger.warning(
+                "query embedding unavailable, falling back to FTS (%s)", type(exc).__name__
+            )
+            return [], REASON_EMBEDDER
+        try:
+            return selected_vector_store.search(vector, limit * 3), None
         except Exception as exc:
             logger.warning(
                 "semantic search unavailable, falling back to FTS (%s)", type(exc).__name__
             )
-            return [], True
+            return [], REASON_VECTOR_BACKEND
 
     def lexical_lane():
         return selected_store.search(query, limit * 3)
@@ -468,8 +487,9 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
                 fuzzy_future.result(),
                 exact_future.result(),
             )
-        semantic, fallback = semantic_future.result()
-    _search_state.lexical_fallback = fallback
+        semantic, fallback_reason = semantic_future.result()
+    _search_state.lexical_fallback = fallback_reason is not None
+    _search_state.fallback_reason = fallback_reason
     if hasattr(selected_store, "search_exact"):
         by_id = {row["id"]: row for row in lexical}
         for row in exact_candidates:
@@ -911,6 +931,7 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
             try:
                 rows = hybrid_search(query, limit * 3, mail_store, mail_vector_store)
                 original_fallback = getattr(_search_state, "lexical_fallback", False)
+                original_reason = getattr(_search_state, "fallback_reason", None)
                 try:
                     translated_query = translate_mail_query(query)
                 except Exception:
@@ -918,6 +939,7 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
                 if translated_query:
                     try:
                         _search_state.lexical_fallback = False
+                        _search_state.fallback_reason = None
                         translated_rows = hybrid_search(
                             translated_query, limit * 3, mail_store, mail_vector_store
                         )
@@ -928,6 +950,7 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
                         pass
                     finally:
                         _search_state.lexical_fallback = original_fallback
+                        _search_state.fallback_reason = original_reason
             finally:
                 _search_state.rank_fusion = previous_mode
         except Exception:
@@ -961,9 +984,9 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
                     if meta:
                         row["mail"] = dict(meta)
         fallback = mail_vector_store is None or getattr(_search_state, "lexical_fallback", False)
-        warnings = (
-            ["mail: semantic search unavailable, lexical (FTS) fallback used"] if fallback else []
-        )
+        reason = getattr(_search_state, "fallback_reason", None) or REASON_VECTOR_BACKEND
+        _search_state.degraded_reasons = {"mail": reason} if fallback else {}
+        warnings = [_fallback_warning("mail", reason)] if fallback else []
         return results, warnings, coverage, {"mail": "lexical_fallback"} if fallback else {}
     if scope not in {"all", "main", "archive", "documents"}:
         raise ValueError("scope must be one of all, main, archive, documents, mail")
@@ -975,6 +998,7 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
         raise LookupError("documents are not configured")
 
     mode = fusion_mode()
+    _search_state.degraded_reasons = {}
     lanes = []
     warnings = []
     merged: dict[str, dict] = {}
@@ -1025,6 +1049,7 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
         name, selected_store, selected_vector_store, _, _ = backend
         previous_mode = getattr(_search_state, "rank_fusion", None)
         _search_state.lexical_fallback = False
+        _search_state.fallback_reason = None
         _search_state.rank_fusion = mode == "rrf"
         try:
             rows = hybrid_search(query, limit * 3, selected_store, selected_vector_store)
@@ -1036,9 +1061,12 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
                 rows = _with_authority_candidates(
                     rows, query, variant, selected_store, authority_settings["doc_paths"]
                 )
-            return rows, getattr(_search_state, "lexical_fallback", False), None
+            reason = getattr(_search_state, "fallback_reason", None)
+            if reason is None and getattr(_search_state, "lexical_fallback", False):
+                reason = REASON_VECTOR_BACKEND
+            return rows, reason, None
         except Exception as exc:
-            return [], False, exc
+            return [], None, exc
         finally:
             _search_state.rank_fusion = previous_mode
 
@@ -1058,7 +1086,7 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
 
     for (name, _selected_store, _selected_vector_store, is_archive, is_document), (
         rows,
-        fallback,
+        fallback_reason,
         exc,
     ) in zip(backends, outcomes, strict=True):
         if exc is not None:
@@ -1067,9 +1095,10 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
             coverage[name] = "unavailable"
             continue
         coverage[name] = "searched"
-        if fallback:
+        if fallback_reason:
             degraded[name] = "lexical_fallback"
-            warnings.append(f"{name}: semantic search unavailable, lexical (FTS) fallback used")
+            _search_state.degraded_reasons[name] = fallback_reason
+            warnings.append(_fallback_warning(name, fallback_reason))
         lane = []
         for row in rows:
             source = unified_source(row, archive=is_archive, document=is_document)
@@ -1480,6 +1509,7 @@ class Handler(BaseHTTPRequestHandler):
                     400, {"error": "q is required and limit must be between 1 and 100"}
                 )
             try:
+                search_source = "archive" if is_archive else "documents" if is_documents else "main"
                 results = hybrid_search(
                     query,
                     limit,
@@ -1499,7 +1529,15 @@ class Handler(BaseHTTPRequestHandler):
                     len(results),
                     (time.monotonic() - started) * 1000,
                 )
-                return self.send_json(200, {"results": results})
+                response: dict = {"results": results}
+                if getattr(_search_state, "lexical_fallback", False):
+                    reason = (
+                        getattr(_search_state, "fallback_reason", None) or REASON_VECTOR_BACKEND
+                    )
+                    response["degraded"] = {search_source: "lexical_fallback"}
+                    response["degraded_reasons"] = {search_source: reason}
+                    response["warnings"] = [_fallback_warning(search_source, reason)]
+                return self.send_json(200, response)
             except Exception as exc:
                 logger.exception("%s failed", parsed.path)
                 return self.send_json(
@@ -1594,6 +1632,12 @@ class Handler(BaseHTTPRequestHandler):
             )
             if degraded:
                 payload["degraded"] = degraded
+                payload["degraded_reasons"] = {
+                    name: getattr(_search_state, "degraded_reasons", {}).get(
+                        name, REASON_VECTOR_BACKEND
+                    )
+                    for name in degraded
+                }
             if warnings:
                 payload["warnings"] = warnings
             if debug:

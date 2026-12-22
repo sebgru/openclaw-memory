@@ -26,7 +26,7 @@ def test_vector_base_once_with_overlapping_evidence(
     vector_row = {**lexical_row, "id": point_id(chunk["id"]), "score": 0.8}
     monkeypatch.setattr(server, "mail_store", selected if mail_scope else None)
     monkeypatch.setattr(server._search_state, "rank_fusion", rank_fusion, raising=False)
-    monkeypatch.setattr(server.embedder, "embed", lambda q: [0.0])
+    monkeypatch.setattr(server.embedder, "embed_query", lambda q: [0.0])
     monkeypatch.setattr(
         selected, "search", lambda *a: [lexical_row] if overlap in {"lexical", "both"} else []
     )
