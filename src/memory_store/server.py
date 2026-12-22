@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 import secrets
 import sqlite3
 import threading
@@ -421,9 +422,83 @@ def fusion_mode():
     return mode
 
 
+AUDIENCES = ("private", "group")
+# Hard ceiling on how many candidates one lane may over-fetch to compensate for
+# rows removed by the audience filter (filter-before-limit, never silent starvation).
+AUDIENCE_MAX_FETCH = env_int("AUDIENCE_MAX_FETCH", 5000)
+_GROUP_SESSION_SEGMENT = re.compile(r"(?:^|[/:])(?:group|channel)(?:[/:]|$)")
+
+
+def default_audience():
+    """Audience used when a request omits ``audience``.
+
+    ``AUDIENCE_DEFAULT`` keeps pre-audience adapters working (``private``). Any
+    unrecognised value fails closed to ``group``. Switch the deployment to
+    ``group`` once every caller sends an explicit audience.
+    """
+    value = os.getenv("AUDIENCE_DEFAULT", "private").strip().casefold()
+    return value if value in AUDIENCES else "group"
+
+
+def resolve_audience(raw):
+    """Return a validated audience; ``None``/blank falls back to the default."""
+    if raw is None or not str(raw).strip():
+        return default_audience()
+    value = str(raw).strip().casefold()
+    if value not in AUDIENCES:
+        raise ValueError("audience must be one of private, group")
+    return value
+
+
+def is_group_session_path(path):
+    """True when an archive path names a group/channel session transcript.
+
+    Archive files are named after their session key, for example
+    ``sessions/<yyyy>/<yyyy-mm>/agent:main:<channel>:group:<id>-1.md``. A
+    ``group`` or ``channel`` segment marks the transcript as non-private.
+    """
+    return bool(_GROUP_SESSION_SEGMENT.search(str(path or "").casefold()))
+
+
+def audience_row_filter(audience, backend="archive"):
+    """Return a row predicate for *audience*/*backend*, or ``None`` if nothing is excluded.
+
+    private: everything except group/channel session transcripts.
+    group:   only archive rows from group/channel sessions; every other row
+             (private transcripts, unknown path shapes, main memory, documents,
+             mail) is excluded. Unknown shapes therefore fail closed.
+    """
+    if audience == "private":
+        return lambda row: not is_group_session_path(row.get("path"))
+    if backend == "archive":
+        return lambda row: is_group_session_path(row.get("path"))
+    return lambda row: False
+
+
+def _fetch_filtered(fetch, want, row_filter):
+    """Fetch up to *want* rows passing *row_filter*, over-fetching when rows are removed.
+
+    The filter runs on candidates before any ranking or limit truncation. A lane
+    that returned a full page is re-queried with a larger window (bounded by
+    ``AUDIENCE_MAX_FETCH``) until enough rows survive or the lane is exhausted.
+    """
+    rows = fetch(want)
+    if row_filter is None:
+        return rows
+    size = want
+    while True:
+        kept = [row for row in rows if row_filter(row)]
+        if len(kept) >= want or len(rows) < size or size >= AUDIENCE_MAX_FETCH:
+            return kept[:want]
+        size = min(size * 4, AUDIENCE_MAX_FETCH)
+        rows = fetch(size)
+
+
 def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFAULT_VECTOR):
     _search_state.lexical_fallback = False
     _search_state.fallback_reason = None
+    # Audience filter set by the caller on this thread; lanes run on pool threads.
+    row_filter = getattr(_search_state, "row_filter", None)
     rank_fusion = getattr(_search_state, "rank_fusion", None)
     if rank_fusion is None:
         rank_fusion = fusion_mode() == "rrf"
@@ -446,7 +521,12 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
             )
             return [], REASON_EMBEDDER
         try:
-            return selected_vector_store.search(vector, limit * 3), None
+            return (
+                _fetch_filtered(
+                    lambda n: selected_vector_store.search(vector, n), limit * 3, row_filter
+                ),
+                None,
+            )
         except Exception as exc:
             logger.warning(
                 "semantic search unavailable, falling back to FTS (%s)", type(exc).__name__
@@ -454,20 +534,24 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
             return [], REASON_VECTOR_BACKEND
 
     def lexical_lane():
-        return selected_store.search(query, limit * 3)
+        return _fetch_filtered(lambda n: selected_store.search(query, n), limit * 3, row_filter)
 
     def fuzzy_lane():
-        return (
-            selected_store.search_fuzzy(query, min(limit * 3, FUZZY_MAX_CANDIDATES))
-            if hasattr(selected_store, "search_fuzzy")
-            else []
+        if not hasattr(selected_store, "search_fuzzy"):
+            return []
+        return _fetch_filtered(
+            lambda n: selected_store.search_fuzzy(query, n),
+            min(limit * 3, FUZZY_MAX_CANDIDATES),
+            row_filter,
         )
 
     def exact_lane():
-        return (
-            selected_store.search_exact(query, min(limit * 2, 100))
-            if hasattr(selected_store, "search_exact")
-            else []
+        if not hasattr(selected_store, "search_exact"):
+            return []
+        return _fetch_filtered(
+            lambda n: selected_store.search_exact(query, min(n, 100)),
+            min(limit * 2, 100),
+            row_filter,
         )
 
     # SQLite in-memory/URI databases can share a thread-affine connection.
@@ -652,13 +736,17 @@ def _lexical_pass(query, limit, selected_store, *, weight=1.0, engine="translate
     Used for the auxiliary translated pass and personal-fact candidates: no
     embedding round trip, so the added latency stays at one FTS query.
     """
-    try:
-        rows = selected_store.search(query, limit, **search)
-    except TypeError:
-        # Stores without prefix/path support (test doubles) get the plain query.
-        if search.get("paths") is not None:
-            return []
-        rows = selected_store.search(query, limit)
+
+    def fetch(n):
+        try:
+            return selected_store.search(query, n, **search)
+        except TypeError:
+            # Stores without prefix/path support (test doubles) get the plain query.
+            if search.get("paths") is not None:
+                return []
+            return selected_store.search(query, n)
+
+    rows = _fetch_filtered(fetch, limit, getattr(_search_state, "row_filter", None))
     max_evidence = max((max(0.0, row.get("score", 0.0)) for row in rows), default=0)
     results = []
     seen = set()
@@ -902,13 +990,17 @@ def apply_search_profile(results, limit, profile):
 COVERAGE_SOURCES = ("main", "archive", "documents")
 
 
-def unified_search(query, limit, scope="all", profile="tool"):
+def unified_search(query, limit, scope="all", profile="tool", audience=None):
     """Search the configured indexes; return ``(results, warnings)``."""
-    results, warnings, *_ = unified_search_with_coverage(query, limit, scope, profile)
+    results, warnings, *_ = unified_search_with_coverage(
+        query, limit, scope, profile, audience=audience
+    )
     return results, warnings
 
 
-def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, debug=False):
+def unified_search_with_coverage(
+    query, limit, scope="all", profile="tool", *, debug=False, audience=None
+):
     """Search the configured indexes and report what was actually searched.
 
     Returns ``(results, warnings, coverage, degraded)``. ``degraded`` maps a searched
@@ -916,14 +1008,20 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
     ``coverage`` maps each of
     main/archive/documents to ``searched`` (backend ran without error),
     ``unavailable`` (requested by scope but not configured or failed) or
-    ``not_searched`` (excluded by scope).
+    ``not_searched`` (excluded by scope or audience).
+
+    ``audience`` (``private`` or ``group``; default ``AUDIENCE_DEFAULT``) is
+    enforced here, on candidates, before ranking and limit truncation.
     """
+    audience = resolve_audience(audience)
     if scope == "mail":
         if profile not in {"tool", "prompt"}:
             raise ValueError("profile must be one of tool, prompt")
+        coverage = dict.fromkeys((*COVERAGE_SOURCES, "mail"), "not_searched")
+        if audience == "group":
+            return [], ["audience=group: mail excluded"], coverage, {}
         if mail_store is None:
             raise LookupError("mail is not configured")
-        coverage = dict.fromkeys((*COVERAGE_SOURCES, "mail"), "not_searched")
         mode = fusion_mode()
         previous_mode = getattr(_search_state, "rank_fusion", None)
         try:
@@ -994,7 +1092,7 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
         raise ValueError("profile must be one of tool, prompt")
     if scope == "archive" and not archive_store:
         raise LookupError("archive is not configured")
-    if scope == "documents" and not documents_store:
+    if scope == "documents" and not documents_store and audience == "private":
         raise LookupError("documents are not configured")
 
     mode = fusion_mode()
@@ -1029,8 +1127,12 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
     backends = []
     coverage = dict.fromkeys(COVERAGE_SOURCES, "not_searched")
     degraded: dict[str, str] = {}
+    excluded = []
     if scope in {"all", "main"}:
-        backends.append(("main", store, vector_store, False, False))
+        if audience == "group":
+            excluded.append("main")
+        else:
+            backends.append(("main", store, vector_store, False, False))
     if scope in {"all", "archive"}:
         if archive_store:
             backends.append(("archive", archive_store, archive_vector_store, True, False))
@@ -1039,19 +1141,26 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
             coverage["archive"] = "unavailable"
 
     if scope in {"all", "documents"}:
-        if documents_store:
+        if audience == "group":
+            excluded.append("documents")
+        elif documents_store:
             backends.append(("documents", documents_store, documents_vector_store, False, True))
         else:
             warnings.append("documents: not configured")
             coverage["documents"] = "unavailable"
 
+    if excluded:
+        warnings.append(f"audience=group: {', '.join(excluded)} excluded")
+
     def search_backend(backend):
         name, selected_store, selected_vector_store, _, _ = backend
+        row_filter = audience_row_filter(audience, name)
         previous_mode = getattr(_search_state, "rank_fusion", None)
         _search_state.lexical_fallback = False
         _search_state.fallback_reason = None
         _search_state.rank_fusion = mode == "rrf"
         try:
+            _search_state.row_filter = row_filter
             rows = hybrid_search(query, limit * 3, selected_store, selected_vector_store)
             if name in translated_lanes:
                 rows = _with_translated_pass(rows, variant, limit * 3, selected_store)
@@ -1061,6 +1170,8 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
                 rows = _with_authority_candidates(
                     rows, query, variant, selected_store, authority_settings["doc_paths"]
                 )
+            # Defence in depth: no augmentation step may reintroduce excluded rows.
+            rows = [row for row in rows if row_filter(row)]
             reason = getattr(_search_state, "fallback_reason", None)
             if reason is None and getattr(_search_state, "lexical_fallback", False):
                 reason = REASON_VECTOR_BACKEND
@@ -1069,6 +1180,7 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
             return [], None, exc
         finally:
             _search_state.rank_fusion = previous_mode
+            _search_state.row_filter = None
 
     # Shared SQLite connections must remain on the caller's thread. Futures are
     # otherwise collected in scope order, preserving tie and warning order.
@@ -1221,6 +1333,12 @@ def unified_search_with_coverage(query, limit, scope="all", profile="tool", *, d
     results = demote_document_variants(results)
     if authority_settings:
         results = authority.lift(results, authority_settings)
+    # Last line of defence after fusion/authority lifts (candidates are already filtered).
+    results = [
+        row
+        for row in results
+        if audience_row_filter(audience, "archive" if row.get("source") == "archive" else "")(row)
+    ]
     # Legacy/main evaluates only delivered rows; RRF keeps query-level evidence.
     _search_state.low_confidence = is_low_confidence(results) if mode == "rrf" else None
     selected = apply_search_profile(results, limit, profile)
@@ -1501,6 +1619,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(404, {"error": "documents are not configured"})
             query = params.get("q", [""])[0]
             try:
+                audience = resolve_audience(params.get("audience", [None])[0])
+            except ValueError:
+                return self.send_json(400, {"error": "audience must be one of private, group"})
+            try:
                 limit = int(params.get("limit", [10])[0])
             except ValueError:
                 return self.send_json(400, {"error": "limit must be an integer"})
@@ -1508,8 +1630,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(
                     400, {"error": "q is required and limit must be between 1 and 100"}
                 )
+            if audience == "group" and not is_archive:
+                # Group audiences get no main memory or documents (fail closed).
+                return self.send_json(200, {"results": []})
             try:
                 search_source = "archive" if is_archive else "documents" if is_documents else "main"
+                _search_state.row_filter = audience_row_filter(
+                    audience, "archive" if is_archive else ""
+                )
                 results = hybrid_search(
                     query,
                     limit,
@@ -1543,9 +1671,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(
                     503, {"error": "search backend unavailable", "detail": str(exc)}
                 )
+            finally:
+                _search_state.row_filter = None
         if parsed.path == "/unified/search":
             current_state = None
-            if FACTS_ENABLED and ("fact_subject" in params or "fact_predicate" in params):
+            try:
+                audience = resolve_audience(params.get("audience", [None])[0])
+            except ValueError:
+                return self.send_json(400, {"error": "audience must be one of private, group"})
+            # Fact lookups are personal data: never returned to a group audience.
+            if (
+                audience == "private"
+                and FACTS_ENABLED
+                and ("fact_subject" in params or "fact_predicate" in params)
+            ):
                 if not self.facts_authorized():
                     return
                 fact_params = {
@@ -1598,10 +1737,14 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 # Keep the long-standing three-argument call shape for the
                 # default profile; callers and test doubles remain compatible.
+                # Keep the long-standing call shapes when nothing new is requested.
+                extra = {"audience": audience} if audience != default_audience() else {}
                 results, warnings, coverage, degraded = (
-                    unified_search_with_coverage(query, limit, scope)
+                    unified_search_with_coverage(query, limit, scope, **extra)
                     if profile == "tool" and not debug
-                    else unified_search_with_coverage(query, limit, scope, profile, debug=debug)
+                    else unified_search_with_coverage(
+                        query, limit, scope, profile, debug=debug, **extra
+                    )
                 )
             except sqlite3.DatabaseError as exc:
                 return self.send_db_unavailable(exc)
@@ -1611,9 +1754,11 @@ class Handler(BaseHTTPRequestHandler):
             except LookupError as exc:
                 return self.send_json(404, {"error": str(exc)})
             logger.info(
-                "/unified/search scope=%s profile=%s limit=%d results=%d warnings=%d took=%.1fms",
+                "/unified/search scope=%s profile=%s audience=%s limit=%d results=%d "
+                "warnings=%d took=%.1fms",
                 scope,
                 profile,
+                audience,
                 limit,
                 len(results),
                 len(warnings),
