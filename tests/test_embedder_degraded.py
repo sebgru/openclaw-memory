@@ -107,15 +107,14 @@ def test_embed_query_returns_the_remote_vector(monkeypatch):
     assert client.embed_query("x") == [1, 0, 0, 0]
 
 
-def test_embed_for_indexing_still_falls_back_to_hash(dead_embedder):
-    assert dead_embedder.embed("hello") == hash_embedding("hello", server.DIM)
+def test_embed_for_indexing_never_falls_back_to_hash(dead_embedder):
+    with pytest.raises(EmbedderUnavailable) as info:
+        dead_embedder.embed("hello")
+    assert SECRET not in str(info.value)
 
 
-def test_embed_for_indexing_small_dimensions_use_simple_fallback(monkeypatch):
-    client = EmbeddingClient("http://embed", dimensions=4)
-    client.RETRY_BACKOFF = 0
-    monkeypatch.setattr(client, "_fetch", lambda text: (_ for _ in ()).throw(OSError("down")))
-    assert len(client.embed("hello")) == 4
+def test_embed_for_indexing_without_url_is_the_configured_hash_embedder():
+    assert EmbeddingClient(None, dimensions=16).embed("hi") == hash_embedding("hi", 16)
 
 
 # --- hybrid_search ---------------------------------------------------------------

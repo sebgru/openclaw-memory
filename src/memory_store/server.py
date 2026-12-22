@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import authority, crosslingual, titlematch
 from .doc_metadata import DEFAULT_FRONTMATTER_DATE_KEYS
 from .document_indexer import DocumentIndexer, IndexBusyError
-from .embeddings import EmbeddingClient
+from .embeddings import EmbedderUnavailable, EmbeddingClient
 from .facts import FactError, FactStore, authorized, token_from_env
 from .fusion import RRF_K, _identities, fuse_scopes
 from .indexer import Indexer
@@ -1699,6 +1699,9 @@ class Handler(BaseHTTPRequestHandler):
                         selected_store, embedder.embed, limit
                     )
                 return self.send_json(200, result)
+            except EmbedderUnavailable:
+                # Never reconcile with substitute vectors; retry once the embedder is back.
+                return self.send_json(503, {"error": "embedder_unavailable"})
             except (ValueError, OSError) as exc:
                 return self.send_json(400, {"error": str(exc)})
         if self.path == "/promotion/promote":
