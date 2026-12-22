@@ -168,7 +168,17 @@ cross-lingual variant was used, and `personal_fact` (`detected`, `reason`, `boos
   `<source>: semantic search unavailable, lexical (FTS) fallback used` warning
   while coverage stays `searched`. A top-level `degraded` object (for example
   `{"main": "lexical_fallback"}`) marks those sources too, so `searched` is not
-  read as semantic-complete; it is omitted when nothing degraded. An unconfigured source selected by `scope`
+  read as semantic-complete; it is omitted when nothing degraded. A sibling
+  `degraded_reasons` object gives a sanitized, fixed-token reason per degraded
+  source: `embedder_unavailable` (an `EMBEDDING_URL` is configured but the query
+  could not be embedded; hash vectors are never substituted, the dense lane is
+  dropped and only FTS runs) or `vector_backend_unavailable`. The embedder case
+  also reads `<source>: semantic search unavailable (embedder unavailable), lexical (FTS) fallback used`.
+  `/search`, `/archive/search` and `/documents/search` add the same `degraded`,
+  `degraded_reasons` and `warnings` fields (only when degraded; healthy payloads
+  are unchanged). Indexing still falls back to hash vectors when the embedder is
+  down. With no `EMBEDDING_URL`, the hash embedder is the configured one and is not
+  reported as degraded. An unconfigured source selected by `scope`
   also adds `<source>: not configured`, so clients that ignore `coverage`
   still see the gap. Clients that ignore unknown fields are unaffected.
 - `/unified/search` adds `low_confidence: true` and a `confidence_note` when no result has lexical or exact evidence and every semantic similarity is below `LOW_CONFIDENCE_SEMANTIC_FLOOR` (default 0.6), i.e. the query probably has no relevant match. Results are still returned. Queries whose terms all appear in a chunk (two or more terms) get `FULL_COVERAGE_BOOST` (default 1.0) so multi-identifier lexical matches rank above semantic-only hits.
@@ -416,8 +426,8 @@ To publish a release, bump `version` in `pyproject.toml` on a `chore/release-vX.
 branch, merge that PR to `main`, then tag the merge commit and push the tag:
 
 ```sh
-git tag -a v1.41.1 -m "Release v1.41.1"
-git push origin v1.41.1
+git tag -a v1.43.0 -m "Release v1.43.0"
+git push origin v1.43.0
 ```
 
 ## Development

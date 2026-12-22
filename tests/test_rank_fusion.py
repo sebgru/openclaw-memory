@@ -229,7 +229,7 @@ class RankFusionTests(unittest.TestCase):
             patch.dict(os.environ, {"UNIFIED_FUSION_MODE": "rrf"}),
             patch.object(server, "store", selected),
             patch.object(server, "vector_store", vector),
-            patch.object(server.embedder, "embed", return_value=[1]),
+            patch.object(server.embedder, "embed_query", return_value=[1]),
             patch.object(server, "nimble_rerank", side_effect=lambda q, rows: rows),
         ):
             results, _ = server.unified_search("sensor.example_temperature_01", 10, "main")
@@ -324,7 +324,7 @@ class RankFusionTests(unittest.TestCase):
         ]
         with (
             patch.object(server._search_state, "rank_fusion", True, create=True),
-            patch.object(server.embedder, "embed", return_value=[1]),
+            patch.object(server.embedder, "embed_query", return_value=[1]),
         ):
             results = server.hybrid_search("unseen", 5, selected, vector)
         self.assertEqual(results[0]["path"], "joint.md")
@@ -341,7 +341,7 @@ class RankFusionTests(unittest.TestCase):
         vector.search.return_value = [hit(point_id("first"), score=0.2), semantic, semantic]
         with (
             patch.dict(os.environ, {"UNIFIED_FUSION_MODE": "rrf"}),
-            patch.object(server.embedder, "embed", return_value=[1]),
+            patch.object(server.embedder, "embed_query", return_value=[1]),
         ):
             rows = server.hybrid_search("unseen", 10, selected, vector)
         self.assertEqual(len(rows), 3)
@@ -369,7 +369,7 @@ class RankFusionTests(unittest.TestCase):
         ]
         with (
             patch.dict(os.environ, {"UNIFIED_FUSION_MODE": "rrf"}),
-            patch.object(server.embedder, "embed", return_value=[1]),
+            patch.object(server.embedder, "embed_query", return_value=[1]),
         ):
             rows = server.hybrid_search("precise phrase", 10, selected, vector)
         self.assertEqual(len(rows), 2)
@@ -386,7 +386,7 @@ class RankFusionTests(unittest.TestCase):
             patch.dict(os.environ, {"UNIFIED_FUSION_MODE": "rrf"}),
             patch.object(server, "store", selected),
             patch.object(server, "vector_store", vector),
-            patch.object(server.embedder, "embed", return_value=[1]),
+            patch.object(server.embedder, "embed_query", return_value=[1]),
             self.assertLogs("memory_store", level="WARNING") as logs,
         ):
             results, warnings, coverage, degraded = server.unified_search_with_coverage(
@@ -468,7 +468,7 @@ class RankFusionTests(unittest.TestCase):
             patch.dict(os.environ, {"UNIFIED_FUSION_MODE": "rrf"}),
             patch.object(server, "store", selected),
             patch.object(server, "vector_store", vector),
-            patch.object(server.embedder, "embed", return_value=[1]),
+            patch.object(server.embedder, "embed_query", return_value=[1]),
         ):
             results, _ = server.unified_search("unseen", 5, "main")
         self.assertTrue(server.is_low_confidence(results))
@@ -740,7 +740,7 @@ class RankFusionTests(unittest.TestCase):
         vector.search.return_value = []
         with (
             patch.object(server._search_state, "rank_fusion", True, create=True),
-            patch.object(server.embedder, "embed", return_value=[1]),
+            patch.object(server.embedder, "embed_query", return_value=[1]),
         ):
             results = server.hybrid_search("sensor", 5, selected, vector)
         self.assertEqual(results[0]["engine_ranks"], {"fuzzy": 1})
@@ -755,7 +755,7 @@ class RankFusionTests(unittest.TestCase):
         vector.search.return_value = []
         with (
             patch.object(server._search_state, "rank_fusion", True, create=True),
-            patch.object(server.embedder, "embed", return_value=[1]),
+            patch.object(server.embedder, "embed_query", return_value=[1]),
         ):
             results = server.hybrid_search("sensor", 5, selected, vector)
         self.assertEqual(len(results), 1)
