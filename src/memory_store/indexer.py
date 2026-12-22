@@ -63,6 +63,15 @@ class Indexer:
             db_path = store.db.execute("PRAGMA database_list").fetchone()[2]
         self.lock_path = db_path + ".lock" if db_path else str(self.root / ".index.lock")
 
+    def busy(self):
+        """True while another process or thread holds the scan lock."""
+        with open(self.lock_path, "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
+
     def scan(self):
         if not self.root.is_dir():
             error = f"document root does not exist: {self.root}"

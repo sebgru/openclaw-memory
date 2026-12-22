@@ -145,10 +145,13 @@ class ArchiveEndpointTests(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertIn("already running", body["error"])
         status, body = self.request("POST", "/archive/index")
-        self.assertEqual((status, body["added"]), (200, 1))
+        self.assertEqual(status, 202)
+        job = server.archive_jobs.wait()
+        self.assertEqual((job["status"], job["counts"]["added"]), ("succeeded", 1))
 
     def test_archive_status_and_search_readable_with_open_reader(self):
-        self.assertEqual(self.request("POST", "/archive/index")[0], 200)
+        self.assertEqual(self.request("POST", "/archive/index")[0], 202)
+        server.archive_jobs.wait()
         status, body = self.request("GET", "/archive/status")
         self.assertEqual((status, body["files"]), (200, 1))
         status, body = self.request("GET", "/archive/search?q=historical")
