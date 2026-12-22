@@ -334,6 +334,8 @@ healthy; when degraded or backfilling they add `embedder` (`ok` or
 `embedder_unavailable`), `pending_embeddings` (chunks still waiting) and `backfilled`
 (chunks embedded by this run). `/status`, `/documents/status` and `/archive/status`
 report `embedding.pending`, and `index.embedder_state` records the last run's outcome.
+The background `POST /archive/index` (202) job shares this path: its `reindex.counts` in
+`/archive/status` carry the same `embedder`, `pending_embeddings` and `backfilled` fields.
 `/reconcile` returns `503 {"error": "embedder_unavailable"}` instead of reconciling with
 substitute vectors. The mail index build's vector publish step raises
 `EmbedderUnavailable` and is retried by the next run (its queue is kept).
