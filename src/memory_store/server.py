@@ -511,6 +511,31 @@ def _allowed_paths(selected_store, row_filter):
     return [path for path in selected_store.paths() if row_filter({"path": path})]
 
 
+class _ScopedStatistics:
+    """Word statistics of one store, limited to what *row_filter* lets the caller see."""
+
+    def __init__(self, selected_store, row_filter):
+        self._store = selected_store
+        self._row_filter = row_filter
+
+    def term_document_counts(self, groups):
+        paths = _allowed_paths(self._store, self._row_filter)
+        if paths is None:  # The store cannot list its paths: count nothing.
+            return 0, [0] * len(groups)
+        return self._store.term_document_counts(groups, paths=paths)
+
+
+def _statistics_store(selected_store, row_filter):
+    """The store to take word statistics from, for the caller's audience.
+
+    Restricted audiences (those with a pushed-down filter) must not be influenced
+    by content they cannot see. ``private`` keeps the whole store.
+    """
+    if not getattr(row_filter, "push_down", False):
+        return selected_store
+    return _ScopedStatistics(selected_store, row_filter)
+
+
 def _fetch_filtered(fetch, want, row_filter):
     """Fetch up to *want* rows passing *row_filter*, over-fetching when rows are removed.
 
@@ -1409,7 +1434,10 @@ def unified_search_with_coverage(
     if warning := _rerank_warning(nimble_last_status()):
         warnings.append(warning)
     # Legacy/main evaluates only delivered rows; RRF keeps query-level evidence.
-    _search_state.confidence_stores = [backend[1] for backend in backends]
+    _search_state.confidence_stores = [
+        _statistics_store(backend[1], audience_row_filter(audience, backend[0]))
+        for backend in backends
+    ]
     _search_state.low_confidence = (
         is_low_confidence(results, query, _search_state.confidence_stores)
         if mode == "rrf"

@@ -166,7 +166,7 @@ cross-lingual variant was used, and `personal_fact` (`detected`, `reason`, `boos
 - **Audience filter (`audience=private|group`).** `/unified/search`, `/search`, `/archive/search` and
   `/documents/search` accept `audience`. The filter runs on lane candidates *before* ranking and the
   result limit (lanes are over-fetched, bounded by `AUDIENCE_MAX_FETCH`, default 5000), so excluded rows
-  never starve the delivered results. For `group`, the allowed paths are applied inside the full-text
+  never starve the delivered results. For `group`, the word statistics behind `low_confidence` also count only the allowed paths, and the allowed paths are applied inside the full-text
   and vector queries themselves (no over-fetching), and a request with no allowed path returns at once
   without embedding or querying. An archive transcript is a group transcript when its path (the
   session key, e.g. `agent:main:telegram:group:<id>-1.md`) has a `group` or `channel` segment.

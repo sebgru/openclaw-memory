@@ -460,18 +460,33 @@ class SQLiteStore:
             for r in rows
         ]
 
-    def term_document_counts(self, groups):
-        """Return the chunk count and, per group, the chunks containing any of its words."""
+    def term_document_counts(self, groups, paths=None):
+        """Return the chunk count and, per group, the chunks containing any of its words.
+
+        With ``paths`` both numbers cover only the chunks of those files.
+        """
         counts = []
+        if paths is not None:
+            if not paths:
+                return 0, [0] * len(groups)
+            clause, allowed = _path_clause(paths)
         with self._read_connection() as db:
-            total = db.execute("SELECT max(rowid) FROM chunks").fetchone()[0] or 0
+            if paths is None:
+                total = db.execute("SELECT max(rowid) FROM chunks").fetchone()[0] or 0
+                sql = "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?"
+                scope: tuple[str, ...] = ()
+            else:
+                total = db.execute(
+                    "SELECT count(*) FROM chunks c WHERE 1" + clause, (allowed,)
+                ).fetchone()[0]
+                sql = (
+                    "SELECT count(*) FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.id"
+                    " WHERE chunks_fts MATCH ?" + clause
+                )
+                scope = (allowed,)
             for group in groups:
                 match = " OR ".join('"' + word.replace('"', "") + '"' for word in group)
-                counts.append(
-                    db.execute(
-                        "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?", (match,)
-                    ).fetchone()[0]
-                )
+                counts.append(db.execute(sql, (match, *scope)).fetchone()[0])
         return total, counts
 
     def search_exact(self, query, limit=32, paths=None):
