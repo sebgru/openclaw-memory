@@ -31,6 +31,7 @@ from .nimble import settings as nimble_settings
 from .promotion import PromotionError, candidates, promote
 from .qdrant import QdrantStore, point_id
 from .reindex_jobs import ReindexJobs
+from .result_dates import file_date, mail_date
 from .sqlite_store import SQLiteStore
 
 logger = logging.getLogger("memory_store")
@@ -376,6 +377,18 @@ _search_state = threading.local()
 # Sanitized reasons reported next to ``lexical_fallback`` (fixed tokens only).
 REASON_EMBEDDER = "embedder_unavailable"
 REASON_VECTOR_BACKEND = "vector_backend_unavailable"
+
+
+def _rerank_warning(status):
+    """Tell the caller when results are not reranked although reranking is on."""
+    status = status or {}
+    if status.get("status") == "failed":
+        cause = "timed out" if status.get("reason") == "deadline" else "failed"
+    elif status.get("status") == "cooldown":
+        cause = "skipped after a recent failure"
+    else:
+        return None
+    return f"rerank: {cause}; results are in search order (not reranked)"
 
 
 def _fallback_warning(name, reason):
@@ -1094,6 +1107,7 @@ def unified_search_with_coverage(
                     ).fetchone()
                     if meta:
                         row["mail"] = dict(meta)
+                        row["provenance"] = {**row["provenance"], **mail_date(meta["date"])}
         fallback = mail_vector_store is None or getattr(_search_state, "lexical_fallback", False)
         reason = getattr(_search_state, "fallback_reason", None) or REASON_VECTOR_BACKEND
         _search_state.degraded_reasons = {"mail": reason} if fallback else {}
@@ -1352,6 +1366,8 @@ def unified_search_with_coverage(
         for row in results
         if audience_row_filter(audience, "archive" if row.get("source") == "archive" else "")(row)
     ]
+    if warning := _rerank_warning(nimble_last_status()):
+        warnings.append(warning)
     # Legacy/main evaluates only delivered rows; RRF keeps query-level evidence.
     _search_state.confidence_stores = [backend[1] for backend in backends]
     _search_state.low_confidence = (
@@ -1372,6 +1388,11 @@ def unified_search_with_coverage(
             item["personal_fact_boost"] = boost
         if not debug:
             item.pop("fusion_debug", None)
+    roots = {"archive": ARCHIVE_ROOT, "document": DOCUMENTS_ROOT}
+    for item in selected:
+        if "provenance" in item:
+            dated = file_date(item, roots.get(item["source"], ROOT))
+            item["provenance"] = {**item["provenance"], **dated}
     return selected, warnings, coverage, degraded
 
 
