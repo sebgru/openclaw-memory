@@ -60,18 +60,21 @@ _EDGE_PUNCTUATION = re.compile(r"^\W+|\W+$")
 
 
 def _bounded_terms(terms):
-    """Drop repeated terms and stop words, then keep at most ``LEXICAL_MAX_TERMS``.
+    """Drop repeated terms; trim further only for unusually long queries.
 
-    Terms are compared casefolded without surrounding punctuation. A query made
-    only of stop words keeps them. Over the cap, terms with a digit win, then
-    longer terms (usually the rarer ones), then earlier ones; the survivors keep
-    their original order.
+    Terms are compared casefolded without surrounding punctuation. Up to
+    ``LEXICAL_MAX_TERMS`` distinct terms are all kept, stop words included, so
+    ordinary questions keep their wording. Only above that are stop words
+    dropped and the rest capped: terms with a digit win, then longer terms
+    (usually the rarer ones), then earlier ones, in their original order.
     """
     unique: dict[str, str] = {}
     for term in terms:
         key = _EDGE_PUNCTUATION.sub("", term.casefold())
         if key:
             unique.setdefault(key, term)
+    if len(unique) <= LEXICAL_MAX_TERMS:
+        return list(unique.values())
     content = [(key, term) for key, term in unique.items() if fold(key) not in _LEXICAL_STOPWORDS]
     content = content or list(unique.items())
     ranked = sorted(

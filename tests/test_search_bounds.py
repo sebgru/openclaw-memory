@@ -25,19 +25,32 @@ DIRECT = "sessions/2026/2026-01/agent:main:telegram:direct:u1-1.md"
 GROUP = "sessions/2026/2026-01/agent:main:telegram:group:g1-1.md"
 
 
+def _filler(count):
+    return [f"q{chr(97 + i // 26)}{chr(97 + i % 26)}" for i in range(count)]
+
+
 class LexicalTermTests(unittest.TestCase):
     def test_repeated_terms_are_dropped_ignoring_case_and_punctuation(self):
         self.assertEqual(
             _lexical_terms("Zorplex zorplex, ZORPLEX? quorbel"), ["Zorplex", "quorbel"]
         )
 
-    def test_german_and_english_stop_words_are_dropped(self):
-        self.assertEqual(
-            _lexical_terms("Wo ist die Zorplex für the quorbel and where?"), ["Zorplex", "quorbel"]
-        )
+    def test_a_query_within_the_cap_keeps_its_stop_words(self):
+        query = "Wo ist die Zorplex für the quorbel and where?"
+        self.assertEqual(_lexical_terms(query), query.split())
 
-    def test_a_query_of_stop_words_only_keeps_them(self):
-        self.assertEqual(_lexical_terms("who are you who"), ["who", "are", "you"])
+    def test_exactly_the_cap_of_distinct_terms_is_left_alone(self):
+        query = ["the", *_filler(LEXICAL_MAX_TERMS - 1)]
+        self.assertEqual(_lexical_terms(" ".join(query + query)), query)
+
+    def test_above_the_cap_stop_words_are_dropped_in_both_languages(self):
+        filler = _filler(LEXICAL_MAX_TERMS - 2)
+        query = " ".join(["die", "the", *filler, "und"])
+        self.assertEqual(_lexical_terms(query), filler)
+
+    def test_a_long_query_of_stop_words_only_keeps_them(self):
+        with patch("memory_store.sqlite_store.LEXICAL_MAX_TERMS", 2):
+            self.assertEqual(_lexical_terms("who are you who"), ["who", "are", "you"][:2])
 
     def test_punctuation_only_terms_are_dropped(self):
         self.assertEqual(_lexical_terms("- zorplex ..."), ["zorplex"])
@@ -46,7 +59,7 @@ class LexicalTermTests(unittest.TestCase):
         self.assertEqual(store.search("- ..."), [])
 
     def test_cap_prefers_digits_then_length_and_keeps_query_order(self):
-        filler = [f"w{chr(97 + i // 26)}{chr(97 + i % 26)}" for i in range(100)]
+        filler = _filler(100)
         query = " ".join(["ab", *filler, "extraordinarily", "x7"])
         terms = _lexical_terms(query)
         self.assertEqual(len(terms), LEXICAL_MAX_TERMS)
