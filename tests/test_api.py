@@ -612,7 +612,7 @@ class ApiTests(unittest.TestCase):
             self.assertTrue(payload["low_confidence"])
             self.assertIn("confidence_note", payload)
             server.unified_search_with_coverage = lambda query, limit, scope: (
-                [{**weak, "lexical_evidence": 3.0}],
+                [{**weak, "text": "a real note", "lexical_evidence": 3.0}],
                 [],
                 coverage,
                 {},

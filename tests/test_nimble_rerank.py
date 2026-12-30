@@ -180,7 +180,10 @@ class NimbleRerankTests(unittest.TestCase):
         return [r["path"][0] for r in payload["results"]]
 
     def without_rerank(self, payload):
-        return {k: v for k, v in payload.items() if k != "rerank"}
+        """The payload minus the rerank status and its failure warning."""
+        kept = {k: v for k, v in payload.items() if k != "rerank"}
+        warnings = [w for w in kept.pop("warnings", []) if not w.startswith("rerank: ")]
+        return {**kept, "warnings": warnings} if warnings else kept
 
     def test_default_off_makes_no_calls_and_matches_baseline(self):
         status, baseline = self.search()
@@ -282,6 +285,9 @@ class NimbleRerankTests(unittest.TestCase):
             payload = self.search()[1]
             self.assertEqual(self.without_rerank(payload), baseline)
             self.assertEqual(payload["rerank"]["status"], "failed")
+            self.assertIn(
+                "rerank: failed; results are in search order (not reranked)", payload["warnings"]
+            )
         finally:
             type(self).stub = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
             type(self).stub.requests = []
