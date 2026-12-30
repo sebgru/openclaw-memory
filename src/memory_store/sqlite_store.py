@@ -7,6 +7,7 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .crosslingual import STOPWORDS_DE, STOPWORDS_EN, fold
 from .embeddings import hash_embedding
 
 # Max ids per FTS ``DELETE ... WHERE id IN (...)``; stays below SQLite's
@@ -52,8 +53,39 @@ def _hyphen_split_enabled():
     return os.getenv("LEXICAL_HYPHEN_SPLIT", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+# Upper bound of terms in one OR full-text query; cost grows with every term.
+LEXICAL_MAX_TERMS = 64
+_LEXICAL_STOPWORDS = frozenset(fold(word) for word in STOPWORDS_DE | STOPWORDS_EN)
+_EDGE_PUNCTUATION = re.compile(r"^\W+|\W+$")
+
+
+def _bounded_terms(terms):
+    """Drop repeated terms; trim further only for unusually long queries.
+
+    Terms are compared casefolded without surrounding punctuation. Up to
+    ``LEXICAL_MAX_TERMS`` distinct terms are all kept, stop words included, so
+    ordinary questions keep their wording. Only above that are stop words
+    dropped and the rest capped: terms with a digit win, then longer terms
+    (usually the rarer ones), then earlier ones, in their original order.
+    """
+    unique: dict[str, str] = {}
+    for term in terms:
+        key = _EDGE_PUNCTUATION.sub("", term.casefold())
+        if key:
+            unique.setdefault(key, term)
+    if len(unique) <= LEXICAL_MAX_TERMS:
+        return list(unique.values())
+    content = [(key, term) for key, term in unique.items() if fold(key) not in _LEXICAL_STOPWORDS]
+    content = content or list(unique.items())
+    ranked = sorted(
+        range(len(content)),
+        key=lambda i: (not any(c.isdigit() for c in content[i][0]), -len(content[i][0]), i),
+    )
+    return [content[i][1] for i in sorted(ranked[:LEXICAL_MAX_TERMS])]
+
+
 def _lexical_terms(query, expand=False):
-    """Keep original FTS terms and append exact curated translations once.
+    """Build the bounded OR-query terms, with exact curated translations appended once.
 
     With ``LEXICAL_HYPHEN_SPLIT`` the parts (3+ characters) of hyphenated terms are
     appended as extra OR terms, so ``credit-data`` also matches ``credit`` or ``data``
@@ -76,7 +108,7 @@ def _lexical_terms(query, expand=False):
                 if len(part) >= 3 and part.casefold() not in seen:
                     terms.append(part)
                     seen.add(part.casefold())
-    return terms
+    return _bounded_terms(terms)
 
 
 def _path_clause(paths):
@@ -403,7 +435,7 @@ class SQLiteStore:
             '"' + x + '"' + ("*" if x.casefold() in prefixes else "")
             for x in _lexical_terms(query, self.bilingual_expansion)
         )
-        if not safe:  # pragma: no cover - blank queries return above; any term yields a token
+        if not safe:  # punctuation only: nothing to match
             return []
         sql = (
             "SELECT c.*, bm25(chunks_fts) AS rank FROM chunks_fts f JOIN chunks c ON c.id=f.id "
@@ -431,18 +463,33 @@ class SQLiteStore:
             for r in rows
         ]
 
-    def term_document_counts(self, groups):
-        """Return the chunk count and, per group, the chunks containing any of its words."""
+    def term_document_counts(self, groups, paths=None):
+        """Return the chunk count and, per group, the chunks containing any of its words.
+
+        With ``paths`` both numbers cover only the chunks of those files.
+        """
         counts = []
+        if paths is not None:
+            if not paths:
+                return 0, [0] * len(groups)
+            clause, allowed = _path_clause(paths)
         with self._read_connection() as db:
-            total = db.execute("SELECT max(rowid) FROM chunks").fetchone()[0] or 0
+            if paths is None:
+                total = db.execute("SELECT max(rowid) FROM chunks").fetchone()[0] or 0
+                sql = "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?"
+                scope: tuple[str, ...] = ()
+            else:
+                total = db.execute(
+                    "SELECT count(*) FROM chunks c WHERE 1" + clause, (allowed,)
+                ).fetchone()[0]
+                sql = (
+                    "SELECT count(*) FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.id"
+                    " WHERE chunks_fts MATCH ?" + clause
+                )
+                scope = (allowed,)
             for group in groups:
                 match = " OR ".join('"' + word.replace('"', "") + '"' for word in group)
-                counts.append(
-                    db.execute(
-                        "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?", (match,)
-                    ).fetchone()[0]
-                )
+                counts.append(db.execute(sql, (match, *scope)).fetchone()[0])
         return total, counts
 
     def search_exact(self, query, limit=32, paths=None):

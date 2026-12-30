@@ -9,7 +9,7 @@ class BilingualExpansionTests(unittest.TestCase):
     def test_terms_are_deterministic_exact_and_deduplicated(self):
         self.assertEqual(
             _lexical_terms("Rechnung INVOICE Rechnung Vertrag", True),
-            ["Rechnung", "INVOICE", "Rechnung", "Vertrag", "contract"],
+            ["Rechnung", "INVOICE", "Vertrag", "contract"],
         )
         self.assertEqual(
             _lexical_terms("Rechnungen invoice-extra", True), ["Rechnungen", "invoice-extra"]
