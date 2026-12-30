@@ -561,7 +561,15 @@ class RankFusionTests(unittest.TestCase):
         def hybrid(query, limit, selected, vector):
             if selected is main:
                 return [hit("weak", semantic_similarity=0.1, lexical_evidence=0)]
-            return [hit("strong", "document", semantic_similarity=0.1, lexical_evidence=2)]
+            return [
+                hit(
+                    "strong",
+                    "document",
+                    text="topic notes",
+                    semantic_similarity=0.1,
+                    lexical_evidence=2,
+                )
+            ]
 
         http = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         Thread(target=http.serve_forever, daemon=True).start()

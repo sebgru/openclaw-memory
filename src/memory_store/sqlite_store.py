@@ -419,6 +419,20 @@ class SQLiteStore:
             for r in rows
         ]
 
+    def term_document_counts(self, groups):
+        """Return the chunk count and, per group, the chunks containing any of its words."""
+        counts = []
+        with self._read_connection() as db:
+            total = db.execute("SELECT max(rowid) FROM chunks").fetchone()[0] or 0
+            for group in groups:
+                match = " OR ".join('"' + word.replace('"', "") + '"' for word in group)
+                counts.append(
+                    db.execute(
+                        "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?", (match,)
+                    ).fetchone()[0]
+                )
+        return total, counts
+
     def search_exact(self, query, limit=32):
         """Fetch a small FTS candidate set containing every significant query term.
 

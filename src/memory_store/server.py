@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import authority, crosslingual, titlematch
+from . import authority, confidence, crosslingual, titlematch
 from .doc_metadata import DEFAULT_FRONTMATTER_DATE_KEYS
 from .document_indexer import DocumentIndexer, IndexBusyError
 from .embeddings import EmbedderUnavailable, EmbeddingClient
@@ -908,20 +908,32 @@ def exact_match_bonus(query, item, fuzzy_terms=()):
     return TERM_COVERAGE_WEIGHT * matched / len(terms), False
 
 
-def is_low_confidence(results):
-    """True when results carry no lexical or exact evidence and weak semantic similarity.
+def is_low_confidence(results, query=None, stores=()):
+    """True when results carry no meaningful evidence and weak semantic similarity.
+
+    Evidence is a verbatim query match, a semantic similarity at or above
+    ``LOW_CONFIDENCE_SEMANTIC_FLOOR``, or lexical hits covering the query's
+    content words (see ``confidence``). Transcripts that only quote the
+    question are ignored. Without ``query`` any lexical hit counts.
 
     Results lacking the relevance fields (unknown) are never reported as low
     confidence. An empty result list is not "low confidence"; it is just empty.
     """
     if not results or any("semantic_similarity" not in item for item in results):
         return False
+    lexical = []
     for item in results:
-        if item.get("lexical_evidence", 0) > 0 or item.get("exact_match"):
+        if query and confidence.is_transcript_echo(query, item):
+            continue
+        if item.get("exact_match"):
             return False
         if item["semantic_similarity"] >= LOW_CONFIDENCE_SEMANTIC_FLOOR:
             return False
-    return True
+        if item.get("lexical_evidence", 0) > 0:
+            lexical.append(item)
+    if not query:
+        return not lexical
+    return not confidence.has_meaningful_match(query, lexical, stores)
 
 
 def unified_source(result, archive=False, document=False):
@@ -1023,6 +1035,7 @@ def unified_search_with_coverage(
         if mail_store is None:
             raise LookupError("mail is not configured")
         mode = fusion_mode()
+        _search_state.confidence_stores = [mail_store]
         previous_mode = getattr(_search_state, "rank_fusion", None)
         try:
             _search_state.rank_fusion = mode == "rrf"
@@ -1340,7 +1353,12 @@ def unified_search_with_coverage(
         if audience_row_filter(audience, "archive" if row.get("source") == "archive" else "")(row)
     ]
     # Legacy/main evaluates only delivered rows; RRF keeps query-level evidence.
-    _search_state.low_confidence = is_low_confidence(results) if mode == "rrf" else None
+    _search_state.confidence_stores = [backend[1] for backend in backends]
+    _search_state.low_confidence = (
+        is_low_confidence(results, query, _search_state.confidence_stores)
+        if mode == "rrf"
+        else None
+    )
     selected = apply_search_profile(results, limit, profile)
     for rank, item in enumerate(selected, 1):
         if debug and "fusion_debug" in item:
@@ -1796,11 +1814,14 @@ class Handler(BaseHTTPRequestHandler):
             # Default-off deployments keep their payload unchanged.
             if rerank_status is not None and rerank_status["status"] != "disabled":
                 payload["rerank"] = rerank_status
-            confidence = getattr(_search_state, "low_confidence", None)
-            if confidence if confidence is not None else is_low_confidence(results):
+            low = getattr(_search_state, "low_confidence", None)
+            if low is None:
+                stores = getattr(_search_state, "confidence_stores", ())
+                low = is_low_confidence(results, query, stores)
+            if low:
                 payload["low_confidence"] = True
                 payload["confidence_note"] = (
-                    "no lexical match and weak semantic similarity; "
+                    "no meaningful lexical match and weak semantic similarity; "
                     "results are probably not relevant to the query"
                 )
             return self.send_json(200, payload)
