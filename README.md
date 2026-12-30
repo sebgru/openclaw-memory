@@ -160,6 +160,9 @@ cross-lingual variant was used, and `personal_fact` (`detected`, `reason`, `boos
   lexical/semantic score contributions. If one selected backend fails, the
   response remains successful with a `warnings` array describing the partial
   result set.
+- **Bounded full-text query.** The OR query built from a prompt drops repeated terms and German and
+  English stop words (unless nothing else is left) and keeps at most 64 terms: terms with a digit
+  first, then longer ones, in their original order.
 - **Audience filter (`audience=private|group`).** `/unified/search`, `/search`, `/archive/search` and
   `/documents/search` accept `audience`. The filter runs on lane candidates *before* ranking and the
   result limit (lanes are over-fetched, bounded by `AUDIENCE_MAX_FETCH`, default 5000), so excluded rows

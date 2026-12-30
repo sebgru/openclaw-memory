@@ -1,4 +1,4 @@
-"""In-query group restriction. Synthetic data only."""
+"""Bounded lexical queries and in-query group restriction. Synthetic data only."""
 
 import json
 import sys
@@ -13,11 +13,45 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import fixture_harness as fh  # noqa: E402
 from memory_store.qdrant import QdrantStore  # noqa: E402
-from memory_store.sqlite_store import SQLiteStore  # noqa: E402
+from memory_store.sqlite_store import (  # noqa: E402
+    LEXICAL_MAX_TERMS,
+    SQLiteStore,
+    _lexical_terms,
+)
 
 SRC = Path(__file__).parents[1] / "src"
 DIRECT = "sessions/2026/2026-01/agent:main:telegram:direct:u1-1.md"
 GROUP = "sessions/2026/2026-01/agent:main:telegram:group:g1-1.md"
+
+
+class LexicalTermTests(unittest.TestCase):
+    def test_repeated_terms_are_dropped_ignoring_case_and_punctuation(self):
+        self.assertEqual(
+            _lexical_terms("Zorplex zorplex, ZORPLEX? quorbel"), ["Zorplex", "quorbel"]
+        )
+
+    def test_german_and_english_stop_words_are_dropped(self):
+        self.assertEqual(
+            _lexical_terms("Wo ist die Zorplex für the quorbel and where?"), ["Zorplex", "quorbel"]
+        )
+
+    def test_a_query_of_stop_words_only_keeps_them(self):
+        self.assertEqual(_lexical_terms("who are you who"), ["who", "are", "you"])
+
+    def test_punctuation_only_terms_are_dropped(self):
+        self.assertEqual(_lexical_terms("- zorplex ..."), ["zorplex"])
+        store = SQLiteStore(enable_fuzzy=False)
+        self.addCleanup(store.close)
+        self.assertEqual(store.search("- ..."), [])
+
+    def test_cap_prefers_digits_then_length_and_keeps_query_order(self):
+        filler = [f"w{chr(97 + i // 26)}{chr(97 + i % 26)}" for i in range(100)]
+        query = " ".join(["ab", *filler, "extraordinarily", "x7"])
+        terms = _lexical_terms(query)
+        self.assertEqual(len(terms), LEXICAL_MAX_TERMS)
+        self.assertEqual(terms[-2:], ["extraordinarily", "x7"])
+        self.assertNotIn("ab", terms)
+        self.assertEqual(terms[:3], filler[:3])
 
 
 class PathRestrictionTests(unittest.TestCase):

@@ -7,6 +7,7 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .crosslingual import STOPWORDS_DE, STOPWORDS_EN, fold
 from .embeddings import hash_embedding
 
 # Max ids per FTS ``DELETE ... WHERE id IN (...)``; stays below SQLite's
@@ -52,8 +53,36 @@ def _hyphen_split_enabled():
     return os.getenv("LEXICAL_HYPHEN_SPLIT", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+# Upper bound of terms in one OR full-text query; cost grows with every term.
+LEXICAL_MAX_TERMS = 64
+_LEXICAL_STOPWORDS = frozenset(fold(word) for word in STOPWORDS_DE | STOPWORDS_EN)
+_EDGE_PUNCTUATION = re.compile(r"^\W+|\W+$")
+
+
+def _bounded_terms(terms):
+    """Drop repeated terms and stop words, then keep at most ``LEXICAL_MAX_TERMS``.
+
+    Terms are compared casefolded without surrounding punctuation. A query made
+    only of stop words keeps them. Over the cap, terms with a digit win, then
+    longer terms (usually the rarer ones), then earlier ones; the survivors keep
+    their original order.
+    """
+    unique: dict[str, str] = {}
+    for term in terms:
+        key = _EDGE_PUNCTUATION.sub("", term.casefold())
+        if key:
+            unique.setdefault(key, term)
+    content = [(key, term) for key, term in unique.items() if fold(key) not in _LEXICAL_STOPWORDS]
+    content = content or list(unique.items())
+    ranked = sorted(
+        range(len(content)),
+        key=lambda i: (not any(c.isdigit() for c in content[i][0]), -len(content[i][0]), i),
+    )
+    return [content[i][1] for i in sorted(ranked[:LEXICAL_MAX_TERMS])]
+
+
 def _lexical_terms(query, expand=False):
-    """Keep original FTS terms and append exact curated translations once.
+    """Build the bounded OR-query terms, with exact curated translations appended once.
 
     With ``LEXICAL_HYPHEN_SPLIT`` the parts (3+ characters) of hyphenated terms are
     appended as extra OR terms, so ``credit-data`` also matches ``credit`` or ``data``
@@ -76,7 +105,7 @@ def _lexical_terms(query, expand=False):
                 if len(part) >= 3 and part.casefold() not in seen:
                     terms.append(part)
                     seen.add(part.casefold())
-    return terms
+    return _bounded_terms(terms)
 
 
 def _path_clause(paths):
@@ -403,7 +432,7 @@ class SQLiteStore:
             '"' + x + '"' + ("*" if x.casefold() in prefixes else "")
             for x in _lexical_terms(query, self.bilingual_expansion)
         )
-        if not safe:  # pragma: no cover - blank queries return above; any term yields a token
+        if not safe:  # punctuation only: nothing to match
             return []
         sql = (
             "SELECT c.*, bm25(chunks_fts) AS rank FROM chunks_fts f JOIN chunks c ON c.id=f.id "

@@ -53,7 +53,6 @@ def test_id_terms_on_keeps_fuzzy_and_plain_terms(monkeypatch):
 def test_hyphen_split_off_keeps_phrase_only(monkeypatch):
     monkeypatch.delenv("LEXICAL_HYPHEN_SPLIT", raising=False)
     assert _lexical_terms("the earlier credit-data analysis?") == [
-        "the",
         "earlier",
         "credit-data",
         "analysis?",
