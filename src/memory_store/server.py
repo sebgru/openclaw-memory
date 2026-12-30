@@ -1458,9 +1458,8 @@ def unified_search_with_coverage(
             item.pop("fusion_debug", None)
     roots = {"archive": ARCHIVE_ROOT, "document": DOCUMENTS_ROOT}
     for item in selected:
-        if "provenance" in item:
-            dated = file_date(item, roots.get(item["source"], ROOT))
-            item["provenance"] = {**item["provenance"], **dated}
+        dated = file_date(item, roots.get(item["source"], ROOT))
+        item["provenance"] = {**item["provenance"], **dated}
     return selected, warnings, coverage, degraded
 
 
