@@ -480,12 +480,35 @@ def audience_row_filter(audience, backend="archive"):
     group:   only archive rows from group/channel sessions; every other row
              (private transcripts, unknown path shapes, main memory, documents,
              mail) is excluded. Unknown shapes therefore fail closed.
+
+    The group predicates are marked ``push_down``: they depend on the path only,
+    so ``_allowed_paths`` can apply them inside the queries.
     """
     if audience == "private":
         return lambda row: not is_group_session_path(row.get("path"))
     if backend == "archive":
-        return lambda row: is_group_session_path(row.get("path"))
-    return lambda row: False
+
+        def keep(row):
+            return is_group_session_path(row.get("path"))
+
+    else:
+
+        def keep(row):
+            return False
+
+    keep.push_down = True  # type: ignore[attr-defined]
+    return keep
+
+
+def _allowed_paths(selected_store, row_filter):
+    """Paths a query may touch, or ``None`` when the queries stay unrestricted.
+
+    Only group filters are pushed down. Callers still apply ``row_filter`` to the
+    returned rows as a second line of defence.
+    """
+    if not getattr(row_filter, "push_down", False) or not hasattr(selected_store, "paths"):
+        return None
+    return [path for path in selected_store.paths() if row_filter({"path": path})]
 
 
 def _fetch_filtered(fetch, want, row_filter):
@@ -519,6 +542,10 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
     selected_vector_store = (
         vector_store if selected_vector_store is _DEFAULT_VECTOR else selected_vector_store
     )
+    allowed = _allowed_paths(selected_store, row_filter)
+    if allowed is not None and not allowed:
+        return []  # nothing may be returned: skip embedding and every query
+    scope = {} if allowed is None else {"paths": allowed}
 
     def semantic_lane():
         """Return ``(rows, reason)``; ``reason`` is a fixed token, never exception text."""
@@ -536,7 +563,9 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
         try:
             return (
                 _fetch_filtered(
-                    lambda n: selected_vector_store.search(vector, n), limit * 3, row_filter
+                    lambda n: selected_vector_store.search(vector, n, **scope),
+                    limit * 3,
+                    row_filter,
                 ),
                 None,
             )
@@ -547,13 +576,15 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
             return [], REASON_VECTOR_BACKEND
 
     def lexical_lane():
-        return _fetch_filtered(lambda n: selected_store.search(query, n), limit * 3, row_filter)
+        return _fetch_filtered(
+            lambda n: selected_store.search(query, n, **scope), limit * 3, row_filter
+        )
 
     def fuzzy_lane():
         if not hasattr(selected_store, "search_fuzzy"):
             return []
         return _fetch_filtered(
-            lambda n: selected_store.search_fuzzy(query, n),
+            lambda n: selected_store.search_fuzzy(query, n, **scope),
             min(limit * 3, FUZZY_MAX_CANDIDATES),
             row_filter,
         )
@@ -562,7 +593,7 @@ def hybrid_search(query, limit, selected_store=None, selected_vector_store=_DEFA
         if not hasattr(selected_store, "search_exact"):
             return []
         return _fetch_filtered(
-            lambda n: selected_store.search_exact(query, min(n, 100)),
+            lambda n: selected_store.search_exact(query, min(n, 100), **scope),
             min(limit * 2, 100),
             row_filter,
         )
@@ -749,6 +780,15 @@ def _lexical_pass(query, limit, selected_store, *, weight=1.0, engine="translate
     Used for the auxiliary translated pass and personal-fact candidates: no
     embedding round trip, so the added latency stays at one FTS query.
     """
+    row_filter = getattr(_search_state, "row_filter", None)
+    allowed = _allowed_paths(selected_store, row_filter)
+    if allowed is not None:
+        wanted = search.get("paths")
+        if wanted is not None:
+            allowed = [path for path in wanted if path in set(allowed)]
+        if not allowed:
+            return []
+        search["paths"] = allowed
 
     def fetch(n):
         try:
@@ -759,7 +799,7 @@ def _lexical_pass(query, limit, selected_store, *, weight=1.0, engine="translate
                 return []
             return selected_store.search(query, n)
 
-    rows = _fetch_filtered(fetch, limit, getattr(_search_state, "row_filter", None))
+    rows = _fetch_filtered(fetch, limit, row_filter)
     max_evidence = max((max(0.0, row.get("score", 0.0)) for row in rows), default=0)
     results = []
     seen = set()
