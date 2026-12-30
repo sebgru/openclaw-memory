@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import sqlite3
@@ -76,6 +77,11 @@ def _lexical_terms(query, expand=False):
                     terms.append(part)
                     seen.add(part.casefold())
     return terms
+
+
+def _path_clause(paths):
+    """SQL restriction to *paths*, bound as one JSON parameter (no variable limit)."""
+    return " AND c.path IN (SELECT value FROM json_each(?))", json.dumps(list(paths))
 
 
 def _fold(text):
@@ -383,6 +389,11 @@ class SQLiteStore:
             db.row_factory = sqlite3.Row
             yield db
 
+    def paths(self):
+        """Return every indexed file path."""
+        with self._read_connection() as db:
+            return [row[0] for row in db.execute("SELECT path FROM files")]
+
     def search(self, query, limit=10, prefix_terms=(), paths=None):
         """FTS5 OR search; ``prefix_terms`` match as ``"term"*``, ``paths`` restricts files."""
         if not query.strip():
@@ -403,8 +414,9 @@ class SQLiteStore:
             paths = list(paths)
             if not paths:
                 return []
-            sql += " AND c.path IN (" + ",".join("?" * len(paths)) + ")"
-            args.extend(paths)
+            clause, value = _path_clause(paths)
+            sql += clause
+            args.append(value)
         with self._read_connection() as db:
             rows = db.execute(sql + " ORDER BY rank LIMIT ?", (*args, limit)).fetchall()
         return [
@@ -433,7 +445,7 @@ class SQLiteStore:
                 )
         return total, counts
 
-    def search_exact(self, query, limit=32):
+    def search_exact(self, query, limit=32, paths=None):
         """Fetch a small FTS candidate set containing every significant query term.
 
         This supplements the broad OR search so a distinctive model/name match
@@ -441,15 +453,20 @@ class SQLiteStore:
         indexed token lookups; result count is capped to keep work bounded.
         """
         terms = [term.strip('"') for term in query.split() if len(term.strip('"')) >= 3]
-        if not terms:
+        if not terms or (paths is not None and not paths):
             return []
+        clause: str = ""
+        values: tuple[str, ...] = ()
+        if paths is not None:
+            clause, value = _path_clause(paths)
+            values = (value,)
         match = " AND ".join('"' + term.replace('"', "") + '"' for term in terms)
         limit = max(1, min(int(limit), 100))
         with self._read_connection() as db:
             rows = db.execute(
                 "SELECT c.*, bm25(chunks_fts) AS rank FROM chunks_fts f "
-                "JOIN chunks c ON c.id=f.id WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?",
-                (match, limit),
+                f"JOIN chunks c ON c.id=f.id WHERE chunks_fts MATCH ?{clause} ORDER BY rank LIMIT ?",
+                (match, *values, limit),
             ).fetchall()
         return [
             {
@@ -492,7 +509,7 @@ class SQLiteStore:
     def close(self):
         self.db.close()
 
-    def search_fuzzy(self, query, limit=20):
+    def search_fuzzy(self, query, limit=20, paths=None):
         """Return typo-tolerant candidates for distinctive query tokens.
 
         FTS5's trigram index narrows the corpus; each candidate word is then
@@ -501,7 +518,7 @@ class SQLiteStore:
         caller's limit and returned best-first; ``score`` is only a stable
         ordering key, not lexical evidence.
         """
-        if not self.enable_fuzzy:
+        if not self.enable_fuzzy or (paths is not None and not paths):
             return []
         import re
 
@@ -515,11 +532,16 @@ class SQLiteStore:
             return []
         trigrams = sorted({token[i : i + 3] for token in tokens for i in range(len(token) - 2)})
         match = " OR ".join('"' + tri.replace('"', '""') + '"' for tri in trigrams)
+        clause: str = ""
+        values: tuple[str, ...] = ()
+        if paths is not None:
+            clause, value = _path_clause(paths)
+            values = (value,)
         with self._read_connection() as db:
             rows = db.execute(
                 "SELECT c.* FROM chunks_trigram t JOIN chunks c ON c.id=t.id "
-                "WHERE chunks_trigram MATCH ? ORDER BY bm25(chunks_trigram) LIMIT ?",
-                (match, FUZZY_SCAN_LIMIT),
+                f"WHERE chunks_trigram MATCH ?{clause} ORDER BY bm25(chunks_trigram) LIMIT ?",
+                (match, *values, FUZZY_SCAN_LIMIT),
             ).fetchall()
         results: list[dict] = []
         for row in rows:

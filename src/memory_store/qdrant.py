@@ -104,11 +104,18 @@ class QdrantStore:
             {"filter": {"must": [{"key": "path", "match": {"value": path}}]}},
         )
 
-    def search(self, vector, limit=20):
+    def search(self, vector, limit=20, paths=None):
+        """Nearest points; ``paths`` restricts the search itself to those files."""
+        body = {"vector": vector, "limit": limit, "with_payload": True}
+        if paths is not None:
+            paths = list(paths)
+            if not paths:
+                return []
+            body["filter"] = {"must": [{"key": "path", "match": {"any": paths}}]}
         result = self._request(
             "POST",
             "/collections/" + quote(self.collection, safe="") + "/points/search",
-            {"vector": vector, "limit": limit, "with_payload": True},
+            body,
         )
         return [
             {"id": str(x["id"]), **x.get("payload", {}), "score": x.get("score", 0.0)}
