@@ -43,7 +43,9 @@ def _bucket(records):
 def calibrate(records, floor=0.6, lexical_free_only=True):
     """Split labelled results at ``floor`` and report relevance rates with 95% CIs."""
     if lexical_free_only:
-        records = [r for r in records if not r.get("lexical_evidence") and not r.get("exact_match")]
+        records = [
+            r for r in records if not r.get("lexical_evidence") and not r.get("exact_match")
+        ]
     below = [r for r in records if r["semantic_similarity"] < floor]
     at_or_above = [r for r in records if r["semantic_similarity"] >= floor]
     flagged_irrelevant = sum(1 for r in below if not r["relevant"])
