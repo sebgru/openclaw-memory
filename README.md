@@ -33,6 +33,8 @@ For a tiered memory layout, including a separate historical session archive and 
 | `QDRANT_URL` | unset | Enables vector search via Qdrant when set |
 | `QDRANT_COLLECTION` | `memory` | Qdrant collection for the main index |
 | `EMBEDDING_URL` | unset | OpenAI-compatible embedding endpoint; the built-in hash embedding is used when unset |
+| `EMBEDDING_INDEX_PAUSE_FACTOR` | `0` | Indexing-only pause as a multiple of successful embedding request duration; disabled at 0 |
+| `EMBEDDING_INDEX_PAUSE_MAX_SECONDS` | `0` | Maximum pause in seconds; disabled at 0. Both settings must be positive |
 | `EMBEDDING_MODEL` | `default` | Model name sent to the embedding endpoint |
 | `EMBEDDING_DIMENSIONS` | `128` | Vector dimensions for the embedding function |
 | `ARCHIVE_ROOT` | unset | Enables the archive API; separate SQLite/Qdrant collections |
