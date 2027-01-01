@@ -67,3 +67,9 @@ def test_success_after_retry_has_no_extra_pause(monkeypatch, clock):
     monkeypatch.setattr(EmbeddingClient, "_fetch", fetch)
     client(monkeypatch).embed("x")
     assert clock == [0.5]
+
+
+def test_no_pause_when_no_time_elapsed(monkeypatch, clock):
+    monkeypatch.setattr("memory_store.embeddings.time.monotonic", lambda: 10.0)
+    client(monkeypatch).embed("x")
+    assert clock == []
